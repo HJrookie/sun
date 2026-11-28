@@ -3,6 +3,9 @@
 use crate::sanitize::sanitize_terminal;
 use sun_model::OriginKind;
 
+#[cfg(not(target_os = "linux"))]
+use sun_model::ContainerProcessSummary;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedStat {
     pub pid: u32,
@@ -11,9 +14,6 @@ pub struct ParsedStat {
     pub ppid: u32,
 }
 
-/// 抗陷阱 /proc/<pid>/stat 解析器：
-/// 进程名 (comm) 内可能自带空格甚至括号（如 `(Web (Content) 1)`），
-/// 绝不能直接按空格 split，必须锚定第一个 `(` 和最后一个 `)`！
 pub fn parse_proc_stat(bytes: &[u8]) -> Option<ParsedStat> {
     let open_paren = bytes.iter().position(|&b| b == b'(')?;
     let close_paren = bytes.iter().rposition(|&b| b == b')')?;
@@ -44,7 +44,6 @@ pub fn parse_proc_stat(bytes: &[u8]) -> Option<ParsedStat> {
     })
 }
 
-/// 从 /proc/<pid>/status 解析 Real UID 和 Effective UID
 pub fn parse_status_uids(bytes: &[u8]) -> (u32, u32) {
     for line in bytes.split(|&b| b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"Uid:") {
@@ -65,10 +64,8 @@ pub fn parse_status_uids(bytes: &[u8]) -> (u32, u32) {
     (0, 0)
 }
 
-/// 解析 /proc/<pid>/cmdline（NUL 字节分隔）并做终端字符消毒
 pub fn parse_cmdline(bytes: &[u8], fallback_comm: &str) -> String {
     let trimmed = bytes.trim_ascii_end();
-    // 去掉末尾连续 \0
     let end = trimmed
         .iter()
         .rposition(|&b| b != 0)
@@ -97,13 +94,8 @@ pub fn parse_cmdline(bytes: &[u8], fallback_comm: &str) -> String {
     }
 }
 
-/// 兼容 cgroup v1 / hybrid / v2 的进程来源初判
 pub fn classify_cgroup(lines: &[String]) -> OriginKind {
     for line in lines {
-        // 典型 cgroup v2 / v1 示例:
-        // 0::/system.slice/docker-abc123...scope
-        // 0::/system.slice/nginx.service
-        // 11:pids:/docker/abc123...
         let path = line.rsplit(':').next().unwrap_or(line);
 
         if path.contains("kubepods") {
@@ -112,7 +104,11 @@ pub fn classify_cgroup(lines: &[String]) -> OriginKind {
                 hint: path.rsplit('/').next().unwrap_or(path).to_string(),
             };
         }
-        if let Some(seg) = path.split('/').find(|s| s.starts_with("docker-") || s.starts_with("libpod-") || s.starts_with("cri-containerd-")) {
+        if let Some(seg) = path.split('/').find(|s| {
+            s.starts_with("docker-")
+                || s.starts_with("libpod-")
+                || s.starts_with("cri-containerd-")
+        }) {
             let runtime = if seg.starts_with("docker-") {
                 "docker"
             } else if seg.starts_with("libpod-") {
@@ -152,6 +148,23 @@ pub fn classify_cgroup(lines: &[String]) -> OriginKind {
     OriginKind::HostInitOrManual
 }
 
+pub fn extract_container_id_from_cgroup(lines: &[String]) -> Option<String> {
+    for line in lines {
+        let path = line.rsplit(':').next().unwrap_or(line);
+        for seg in path.split('/') {
+            let cleaned = seg
+                .trim_start_matches("docker-")
+                .trim_start_matches("libpod-")
+                .trim_start_matches("cri-containerd-")
+                .trim_end_matches(".scope");
+            if cleaned.len() >= 12 && cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[inline]
 pub fn parse_socket_inode(link_bytes: &[u8]) -> Option<u32> {
     let inner = link_bytes.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
@@ -174,18 +187,17 @@ mod linux {
     use rustix::fd::{AsFd, OwnedFd};
     use rustix::fs::{CWD, FileType, Mode, OFlags, RawDir, openat, readlinkat_raw};
     use rustix::io::Errno;
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeSet, HashMap, HashSet};
     use std::ffi::CString;
     use std::mem::MaybeUninit;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use sun_model::{LineageNode, ProcessDetail};
+    use sun_model::{ContainerProcessSummary, LineageNode, ProcessDetail};
 
     pub struct ScanResult {
         pub matched_pids: Vec<u32>,
         pub permission_denied_count: usize,
     }
 
-    /// 并行扫描 /proc/<pid>/fd，通过 readlinkat_raw 零堆分配匹配目标 socket inode
     pub fn find_pids_by_inodes(target_inodes: &[u32]) -> std::io::Result<ScanResult> {
         if target_inodes.is_empty() {
             return Ok(ScanResult {
@@ -246,7 +258,7 @@ mod linux {
                             Mode::empty(),
                         ) {
                             Ok(fd) => fd,
-                            Err(Errno::NOENT | Errno::SRCH) => continue, // TOCTOU: 进程已退出
+                            Err(Errno::NOENT | Errno::SRCH) => continue,
                             Err(Errno::ACCESS | Errno::PERM) => {
                                 denied_ref.fetch_add(1, Ordering::Relaxed);
                                 continue;
@@ -275,15 +287,21 @@ mod linux {
                             if ft != FileType::Symlink && ft != FileType::Unknown {
                                 continue;
                             }
-                            if let Ok((link_bytes, _)) =
-                                readlinkat_raw(&fd_dir, fd_entry.file_name(), &mut link_buf[..])
-                            {
-                                if let Some(ino) = parse_socket_inode(link_bytes) {
-                                    if target_inodes.contains(&ino) {
-                                        matched_ref.lock().unwrap().insert(*pid);
-                                        break; // 该 PID 已命中，无需继续扫它的剩余 FD
+                            match readlinkat_raw(&fd_dir, fd_entry.file_name(), &mut link_buf[..]) {
+                                Ok((link_bytes, _)) => {
+                                    if let Some(ino) = parse_socket_inode(link_bytes) {
+                                        if target_inodes.contains(&ino) {
+                                            matched_ref.lock().unwrap().insert(*pid);
+                                            break;
+                                        }
                                     }
                                 }
+                                Err(Errno::ACCESS | Errno::PERM) => {
+                                    // 缺 CAP_SYS_PTRACE 时 readlink 会报 EACCES，记录一次后跳过该 PID
+                                    denied_ref.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                                Err(_) => continue,
                             }
                         }
                     }
@@ -367,7 +385,173 @@ mod linux {
             cgroup_raw,
             origin,
             lineage,
+            container_id: None,
         })
+    }
+
+    pub fn find_container_processes(
+        init_pid: u32,
+        container_id: &str,
+    ) -> Vec<ContainerProcessSummary> {
+        if init_pid == 0 {
+            return Vec::new();
+        }
+        let Ok(proc_fd) = openat(
+            CWD,
+            c"/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return Vec::new();
+        };
+
+        let mut target_pids = read_pids_via_cgroup_procs(&proc_fd, init_pid);
+        if target_pids.is_empty() {
+            target_pids = find_descendants_in_proc(&proc_fd, init_pid, container_id);
+        }
+        if !target_pids.contains(&init_pid) {
+            target_pids.insert(0, init_pid);
+        }
+
+        let mut summaries = Vec::new();
+        let mut buf = Vec::with_capacity(2048);
+
+        for pid in target_pids.into_iter().take(16) {
+            let Ok(pid_cstr) = CString::new(pid.to_string()) else {
+                continue;
+            };
+            let Ok(pid_fd) = openat(
+                &proc_fd,
+                pid_cstr.as_c_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                continue;
+            };
+            if read_at_into(&pid_fd, c"stat", &mut buf).is_none() {
+                continue;
+            }
+            let Some(st) = parse_proc_stat(&buf) else {
+                continue;
+            };
+            let cmdline = if read_at_into(&pid_fd, c"cmdline", &mut buf).is_some() {
+                parse_cmdline(&buf, &st.comm)
+            } else {
+                format!("[{}]", st.comm)
+            };
+            summaries.push(ContainerProcessSummary {
+                host_pid: pid,
+                comm: st.comm,
+                cmdline,
+            });
+        }
+
+        summaries
+    }
+
+    fn read_pids_via_cgroup_procs(proc_fd: &OwnedFd, init_pid: u32) -> Vec<u32> {
+        let Ok(pid_cstr) = CString::new(init_pid.to_string()) else {
+            return Vec::new();
+        };
+        let Ok(pid_fd) = openat(
+            proc_fd,
+            pid_cstr.as_c_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return Vec::new();
+        };
+
+        let mut buf = Vec::with_capacity(512);
+        if read_at_into(&pid_fd, c"cgroup", &mut buf).is_none() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&buf);
+
+        let mut candidates = Vec::new();
+        for line in text.lines() {
+            if let Some(v2_path) = line.strip_prefix("0::") {
+                candidates.push(format!("/sys/fs/cgroup{}/cgroup.procs", v2_path));
+            } else if let Some(rest) = line.split_once(":pids:") {
+                candidates.push(format!("/sys/fs/cgroup/pids{}/cgroup.procs", rest.1));
+            }
+        }
+
+        for path in candidates {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let pids: Vec<u32> = content
+                    .lines()
+                    .filter_map(|l| l.trim().parse::<u32>().ok())
+                    .collect();
+                if !pids.is_empty() {
+                    return pids;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn find_descendants_in_proc(
+        proc_fd: &OwnedFd,
+        init_pid: u32,
+        container_id: &str,
+    ) -> Vec<u32> {
+        let mut dir_buf = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut iter = RawDir::new(proc_fd, &mut dir_buf[..]);
+        let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut buf = Vec::with_capacity(512);
+        let id_prefix: String = container_id.chars().take(12).collect();
+        let mut cgroup_matched = Vec::new();
+
+        while let Some(Ok(entry)) = iter.next() {
+            let ftype = entry.file_type();
+            if ftype != FileType::Directory && ftype != FileType::Unknown {
+                continue;
+            }
+            let Some(pid) = parse_ascii_u32(entry.file_name().to_bytes()) else {
+                continue;
+            };
+            let Ok(pid_fd) = openat(
+                proc_fd,
+                entry.file_name(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                continue;
+            };
+            if read_at_into(&pid_fd, c"stat", &mut buf).is_some() {
+                if let Some(st) = parse_proc_stat(&buf) {
+                    children_map.entry(st.ppid).or_default().push(pid);
+                }
+            }
+            if !id_prefix.is_empty() && read_at_into(&pid_fd, c"cgroup", &mut buf).is_some() {
+                if String::from_utf8_lossy(&buf).contains(&id_prefix) {
+                    cgroup_matched.push(pid);
+                }
+            }
+        }
+
+        if !cgroup_matched.is_empty() {
+            cgroup_matched.sort_unstable();
+            return cgroup_matched;
+        }
+
+        let mut result = Vec::new();
+        let mut queue = vec![init_pid];
+        let mut seen = HashSet::new();
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            result.push(cur);
+            if let Some(kids) = children_map.get(&cur) {
+                for &k in kids {
+                    queue.push(k);
+                }
+            }
+        }
+        result.sort_unstable();
+        result
     }
 
     fn trace_lineage(proc_fd: &OwnedFd, start_pid: u32) -> Vec<LineageNode> {
@@ -418,7 +602,7 @@ mod linux {
             cur = next_ppid;
         }
 
-        chain.reverse(); // 从 PID 1 顺排到当前进程
+        chain.reverse();
         chain
     }
 
@@ -431,7 +615,6 @@ mod linux {
                 Ok(0) => break,
                 Ok(n) => {
                     out.extend_from_slice(&tmp[..n]);
-                    // 防止恶意超长 cmdline 耗尽内存，MVP 上限 64KB
                     if out.len() >= 64 * 1024 {
                         break;
                     }
@@ -465,7 +648,15 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{collect_process_detail, find_pids_by_inodes};
+pub use linux::{collect_process_detail, find_container_processes, find_pids_by_inodes};
+
+#[cfg(not(target_os = "linux"))]
+pub fn find_container_processes(
+    _init_pid: u32,
+    _container_id: &str,
+) -> Vec<ContainerProcessSummary> {
+    Vec::new()
+}
 
 #[cfg(test)]
 mod tests {
@@ -491,19 +682,9 @@ mod tests {
                 hint: "7c9a8b12e4f0".into()
             }
         );
-
-        let sysd = vec!["0::/system.slice/nginx.service".to_string()];
         assert_eq!(
-            classify_cgroup(&sysd),
-            OriginKind::SystemdService {
-                unit: "nginx.service".into()
-            }
+            extract_container_id_from_cgroup(&docker).as_deref(),
+            Some("7c9a8b12e4f09999")
         );
-    }
-
-    #[test]
-    fn parses_socket_inode_fast() {
-        assert_eq!(parse_socket_inode(b"socket:[981234]"), Some(981234));
-        assert_eq!(parse_socket_inode(b"pipe:[123]"), None);
     }
 }

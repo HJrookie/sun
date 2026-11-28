@@ -11,5 +11,6 @@ path = "src/main.rs"
 [dependencies]
 sun-model = { path = "../sun-model" }
 sun-core = { path = "../sun-core" }
+sun-provider-docker = { path = "../sun-provider-docker" }
 sun-render = { path = "../sun-render" }
 clap = { workspace = true }

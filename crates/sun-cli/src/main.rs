@@ -2,6 +2,10 @@
 
 use clap::Parser;
 use std::io::IsTerminal;
+use std::sync::Arc;
+use std::time::Duration;
+use sun_core::traits::RuntimeProvider;
+use sun_provider_docker::DockerProvider;
 
 #[derive(Parser, Debug)]
 #[command(name = "sun", version, about = "Illuminate what's running on your Linux box")]
@@ -24,13 +28,21 @@ fn main() {
 
     let Ok(port) = cleaned.parse::<u16>() else {
         eprintln!(
-            "MVP 阶段当前仅验证端口号直查（例如 `sun 8080`），收到: {}",
+            "当前原型支持端口号直查（例如 `sun 8080`），收到: {}",
             cli.target
         );
         std::process::exit(2);
     };
 
-    let report = sun_core::inspect_port(port);
+    // 依赖注入组装点：未来只需往此 Vec 追加新的 Provider（如 Containerd / Systemd）
+    let providers: Vec<Arc<dyn RuntimeProvider>> = vec![Arc::new(DockerProvider::auto_discover())];
+
+    let report = sun_core::inspect_port_with_providers(
+        port,
+        &providers,
+        Duration::from_millis(120),
+    );
+
     let stdout = std::io::stdout();
     let use_color = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none();
 

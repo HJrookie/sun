@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/sun-model",
     "crates/sun-core",
+    "crates/sun-provider-docker",
     "crates/sun-render",
     "crates/sun-cli",
 ]
@@ -13,13 +14,11 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# 现代安全系统调用库：Linux 下走 linux_raw 直接系统调用，绕过 libc 开销
-rustix = { version = "1.1.6", features = ["fs", "net"] }
+rustix = { version = "1.1.6", features = ["fs", "net", "process"] }
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# 极致发布瘦身与内联优化配置
 [profile.release]
 opt-level = 3
 lto = "fat"

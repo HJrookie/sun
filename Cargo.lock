@@ -173,6 +173,7 @@ dependencies = [
  "clap",
  "sun-core",
  "sun-model",
+ "sun-provider-docker",
  "sun-render",
 ]
 
@@ -189,6 +190,17 @@ name = "sun-model"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "sun-provider-docker"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "sun-core",
+ "sun-model",
 ]
 
 [[package]]
