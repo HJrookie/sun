@@ -1,0 +1,9 @@
+[package]
+name = "sun-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sun-model = { path = "../sun-model" }
+serde_json = { workspace = true }

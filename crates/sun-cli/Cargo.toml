@@ -1,0 +1,15 @@
+[package]
+name = "sun-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sun"
+path = "src/main.rs"
+
+[dependencies]
+sun-model = { path = "../sun-model" }
+sun-core = { path = "../sun-core" }
+sun-render = { path = "../sun-render" }
+clap = { workspace = true }

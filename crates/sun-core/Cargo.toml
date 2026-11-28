@@ -1,0 +1,11 @@
+[package]
+name = "sun-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sun-model = { path = "../sun-model" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true }
