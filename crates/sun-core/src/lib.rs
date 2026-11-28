@@ -3,11 +3,13 @@
 pub mod procfs;
 pub mod sanitize;
 pub mod sock_diag;
+pub mod topology;
 pub mod traits;
+pub mod vitals;
 
+use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
 use sun_model::ContainerDetail;
@@ -96,8 +98,6 @@ pub fn inspect_port_with_providers(
                     &mut hints,
                 );
             }
-            // 若未能关联到任何容器（如无宿主进程视图、userland-proxy=false、无 CAP_SYS_PTRACE 等）
-            // 且 Netlink 确实发现了监听端口，则启用端口级直查兜底！
             if containers.is_empty() && !sockets.is_empty() {
                 run_socket_fallback_providers(
                     &sockets,
@@ -110,6 +110,18 @@ pub fn inspect_port_with_providers(
         }
         let provider_us = t_prov.elapsed().as_micros() as u64;
 
+        // 邻居拓扑与健康预警（在容器穿透之后运行，这样容器内进程也能一起算出内存总和与外部 DB 依赖！）
+        let t_topo = Instant::now();
+        if !processes.is_empty() || !containers.is_empty() {
+            topology::enrich_ecosystem_vitals_and_topology(
+                &mut processes,
+                &mut containers,
+                providers,
+                &mut hints,
+            );
+        }
+        let topology_us = t_topo.elapsed().as_micros() as u64;
+
         EcosystemReport {
             schema_version: 1,
             query: format!(":{}", port),
@@ -121,6 +133,7 @@ pub fn inspect_port_with_providers(
                 sock_diag_us,
                 proc_scan_us,
                 enrich_us,
+                topology_us,
                 provider_us,
                 total_us: total_start.elapsed().as_micros() as u64,
             },

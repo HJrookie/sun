@@ -407,6 +407,8 @@ pub fn build_container_detail(runtime: &str, inspect: ContainerInspect) -> Conta
         entrypoint_cmd,
         init_host_pid,
         internal_processes,
+        aggregate_rss_bytes: None,
+        network: None,
     }
 }
 

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::sanitize::sanitize_terminal;
+use crate::vitals::parse_status_vitals;
 use sun_model::OriginKind;
 
 #[cfg(not(target_os = "linux"))]
@@ -12,8 +13,10 @@ pub struct ParsedStat {
     pub comm: String,
     pub state: char,
     pub ppid: u32,
+    pub starttime_ticks: u64,
 }
 
+/// 抗陷阱 /proc/<pid>/stat 解析器：锚定第一个 `(` 和最后一个 `)`，提取 state/ppid/starttime
 pub fn parse_proc_stat(bytes: &[u8]) -> Option<ParsedStat> {
     let open_paren = bytes.iter().position(|&b| b == b'(')?;
     let close_paren = bytes.iter().rposition(|&b| b == b')')?;
@@ -30,38 +33,30 @@ pub fn parse_proc_stat(bytes: &[u8]) -> Option<ParsedStat> {
     let rest = bytes.get(close_paren + 1..)?.trim_ascii_start();
     let mut parts = rest.split(|&b| b == b' ').filter(|s| !s.is_empty());
 
-    let state_bytes = parts.next()?;
+    let state_bytes = parts.next()?; // index 0 (field 3)
     let state = state_bytes.first().copied().map(char::from).unwrap_or('?');
 
-    let ppid_bytes = parts.next()?;
+    let ppid_bytes = parts.next()?; // index 1 (field 4)
     let ppid: u32 = std::str::from_utf8(ppid_bytes).ok()?.parse().ok()?;
+
+    // field 22 (starttime) 为 `)` 后的第 19 个字段；前面已消费 index 0 和 1，再跳过 17 个即到 index 19
+    let starttime_ticks = parts
+        .nth(17)
+        .and_then(|b| std::str::from_utf8(b).ok()?.parse::<u64>().ok())
+        .unwrap_or(0);
 
     Some(ParsedStat {
         pid,
         comm,
         state,
         ppid,
+        starttime_ticks,
     })
 }
 
 pub fn parse_status_uids(bytes: &[u8]) -> (u32, u32) {
-    for line in bytes.split(|&b| b == b'\n') {
-        if let Some(rest) = line.strip_prefix(b"Uid:") {
-            let mut nums = rest
-                .split(|&b| b == b' ' || b == b'\t')
-                .filter(|s| !s.is_empty());
-            let ruid = nums
-                .next()
-                .and_then(|b| std::str::from_utf8(b).ok()?.parse::<u32>().ok())
-                .unwrap_or(0);
-            let euid = nums
-                .next()
-                .and_then(|b| std::str::from_utf8(b).ok()?.parse::<u32>().ok())
-                .unwrap_or(ruid);
-            return (ruid, euid);
-        }
-    }
-    (0, 0)
+    let v = parse_status_vitals(bytes);
+    (v.uid, v.euid)
 }
 
 pub fn parse_cmdline(bytes: &[u8], fallback_comm: &str) -> String {
@@ -184,6 +179,8 @@ pub fn parse_socket_inode(link_bytes: &[u8]) -> Option<u32> {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::sock_diag::{KernelSocket, parse_proc_net_tcp};
+    use crate::vitals::collect_vitals;
     use rustix::fd::{AsFd, OwnedFd};
     use rustix::fs::{CWD, FileType, Mode, OFlags, RawDir, openat, readlinkat_raw};
     use rustix::io::Errno;
@@ -191,7 +188,7 @@ mod linux {
     use std::ffi::CString;
     use std::mem::MaybeUninit;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use sun_model::{ContainerProcessSummary, LineageNode, ProcessDetail};
+    use sun_model::{ContainerProcessSummary, LineageNode, ProcessDetail, SocketProto};
 
     pub struct ScanResult {
         pub matched_pids: Vec<u32>,
@@ -297,7 +294,6 @@ mod linux {
                                     }
                                 }
                                 Err(Errno::ACCESS | Errno::PERM) => {
-                                    // 缺 CAP_SYS_PTRACE 时 readlink 会报 EACCES，记录一次后跳过该 PID
                                     denied_ref.fetch_add(1, Ordering::Relaxed);
                                     break;
                                 }
@@ -338,11 +334,20 @@ mod linux {
         read_at_into(&pid_fd, c"stat", &mut buf)?;
         let stat = parse_proc_stat(&buf)?;
 
-        let (uid, euid) = if read_at_into(&pid_fd, c"status", &mut buf).is_some() {
-            parse_status_uids(&buf)
+        let status_vitals = if read_at_into(&pid_fd, c"status", &mut buf).is_some() {
+            parse_status_vitals(&buf)
         } else {
-            (0, 0)
+            Default::default()
         };
+        let uid = status_vitals.uid;
+        let euid = status_vitals.euid;
+
+        let vitals = Some(collect_vitals(
+            &pid_fd,
+            stat.state,
+            stat.starttime_ticks,
+            status_vitals,
+        ));
 
         let cmdline = if read_at_into(&pid_fd, c"cmdline", &mut buf).is_some() {
             parse_cmdline(&buf, &stat.comm)
@@ -386,7 +391,151 @@ mod linux {
             origin,
             lineage,
             container_id: None,
+            vitals,
+            network: None,
         })
+    }
+
+    /// 收集指定 PID 打开的全部 Socket Inode
+    pub fn collect_pid_socket_inodes(pid: u32) -> HashSet<u32> {
+        let mut inodes = HashSet::new();
+        let Ok(proc_fd) = openat(
+            CWD,
+            c"/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return inodes;
+        };
+        let Ok(pid_cstr) = CString::new(pid.to_string()) else {
+            return inodes;
+        };
+        let Ok(pid_fd) = openat(
+            &proc_fd,
+            pid_cstr.as_c_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return inodes;
+        };
+        let Ok(fd_dir) = openat(
+            &pid_fd,
+            c"fd",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return inodes;
+        };
+
+        let mut dir_buf = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut link_buf = [MaybeUninit::<u8>::uninit(); 128];
+        let mut iter = RawDir::new(&fd_dir, &mut dir_buf[..]);
+        while let Some(Ok(entry)) = iter.next() {
+            let ft = entry.file_type();
+            if ft != FileType::Symlink && ft != FileType::Unknown {
+                continue;
+            }
+            if let Ok((link_bytes, _)) = readlinkat_raw(&fd_dir, entry.file_name(), &mut link_buf[..]) {
+                if let Some(ino) = parse_socket_inode(link_bytes) {
+                    inodes.insert(ino);
+                }
+            }
+        }
+        inodes
+    }
+
+    /// 判断目标 PID 是否与 sun 当前进程处于不同的 Network Namespace
+    pub fn shares_self_netns(pid: u32) -> bool {
+        let Ok(proc_fd) = openat(
+            CWD,
+            c"/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return true;
+        };
+        let self_ns = readlink_path(&proc_fd, c"self/ns/net");
+        let Ok(target_path) = CString::new(format!("{pid}/ns/net")) else {
+            return true;
+        };
+        let target_ns = readlink_path(&proc_fd, target_path.as_c_str());
+        match (self_ns, target_ns) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+
+    /// 跨 netns 时直读 `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` 获取该容器视角的 Socket 表
+    pub fn read_pid_net_sockets(pid: u32) -> Vec<KernelSocket> {
+        let mut out = Vec::new();
+        let Ok(proc_fd) = openat(
+            CWD,
+            c"/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return out;
+        };
+        let Ok(pid_cstr) = CString::new(pid.to_string()) else {
+            return out;
+        };
+        let Ok(pid_fd) = openat(
+            &proc_fd,
+            pid_cstr.as_c_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return out;
+        };
+
+        let mut buf = Vec::with_capacity(8192);
+        let tables = [
+            (c"net/tcp", false, SocketProto::Tcp),
+            (c"net/tcp6", true, SocketProto::Tcp),
+            (c"net/udp", false, SocketProto::Udp),
+            (c"net/udp6", true, SocketProto::Udp),
+        ];
+        for (name, is_v6, proto) in tables {
+            if read_at_into(&pid_fd, name, &mut buf).is_some() {
+                out.extend(parse_proc_net_tcp(&buf, is_v6, proto));
+            }
+        }
+        out
+    }
+
+    /// 读取多个 PID 的 RSS 内存总和（用于计算容器多 Worker 总物理内存）
+    pub fn sum_pids_rss_bytes(pids: &[u32]) -> Option<u64> {
+        let proc_fd = openat(
+            CWD,
+            c"/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let mut buf = Vec::with_capacity(2048);
+        let mut total = 0u64;
+        let mut any = false;
+
+        for &pid in pids {
+            let Ok(pid_cstr) = CString::new(pid.to_string()) else {
+                continue;
+            };
+            let Ok(pid_fd) = openat(
+                &proc_fd,
+                pid_cstr.as_c_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                continue;
+            };
+            if read_at_into(&pid_fd, c"status", &mut buf).is_some() {
+                if let Some(rss) = parse_status_vitals(&buf).rss_bytes {
+                    total = total.saturating_add(rss);
+                    any = true;
+                }
+            }
+        }
+        any.then_some(total)
     }
 
     pub fn find_container_processes(
@@ -416,7 +565,7 @@ mod linux {
         let mut summaries = Vec::new();
         let mut buf = Vec::with_capacity(2048);
 
-        for pid in target_pids.into_iter().take(16) {
+        for pid in target_pids.into_iter().take(32) {
             let Ok(pid_cstr) = CString::new(pid.to_string()) else {
                 continue;
             };
@@ -627,6 +776,10 @@ mod linux {
     }
 
     fn readlink_str(dir_fd: &OwnedFd, name: &std::ffi::CStr) -> Option<String> {
+        readlink_path(dir_fd, name)
+    }
+
+    fn readlink_path(dir_fd: &OwnedFd, name: &std::ffi::CStr) -> Option<String> {
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let (bytes, _) = readlinkat_raw(dir_fd, name, &mut buf[..]).ok()?;
         Some(sanitize_terminal(&String::from_utf8_lossy(bytes)))
@@ -648,7 +801,10 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{collect_process_detail, find_container_processes, find_pids_by_inodes};
+pub use linux::{
+    collect_pid_socket_inodes, collect_process_detail, find_container_processes,
+    find_pids_by_inodes, read_pid_net_sockets, shares_self_netns, sum_pids_rss_bytes,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub fn find_container_processes(
@@ -664,12 +820,13 @@ mod tests {
 
     #[test]
     fn parses_stat_with_spaces_and_nested_parens() {
-        let raw = b"4155 (Web (Content) 1) S 2301 4155 4155 0 -1 4194304";
+        let raw = b"4155 (Web (Content) 1) S 2301 4155 4155 0 -1 4194304 10 0 0 0 12 3 0 0 20 0 1 0 987654 102400";
         let st = parse_proc_stat(raw).expect("should parse tricky comm");
         assert_eq!(st.pid, 4155);
         assert_eq!(st.comm, "Web (Content) 1");
         assert_eq!(st.state, 'S');
         assert_eq!(st.ppid, 2301);
+        assert_eq!(st.starttime_ticks, 987654);
     }
 
     #[test]
