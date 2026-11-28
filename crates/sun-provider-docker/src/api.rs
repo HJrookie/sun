@@ -49,6 +49,12 @@ pub fn parse_docker_proxy_cmdline(cmdline: &str) -> ProxyArgs {
 pub struct ContainerSummary {
     pub id: String,
     #[serde(default)]
+    pub names: Option<Vec<String>>,
+    #[serde(default)]
+    pub image: Option<String>,
+    #[serde(default)]
+    pub labels: Option<HashMap<String, String>>,
+    #[serde(default)]
     pub ports: Option<Vec<ApiPort>>,
     #[serde(default)]
     pub network_settings: Option<SummaryNetworkSettings>,
@@ -294,6 +300,37 @@ pub fn match_all_containers_by_sockets<'a>(
                 .any(|&(tp, tproto)| tp == pub_port && p.proto.eq_ignore_ascii_case(tproto))
         });
         if hit {
+            ids.push(c.id.as_str());
+        }
+    }
+    ids
+}
+
+
+pub fn match_containers_by_name<'a>(
+    containers: &'a [ContainerSummary],
+    keyword: &str,
+) -> Vec<&'a str> {
+    let needle = keyword.to_ascii_lowercase();
+    let mut ids = Vec::new();
+    for c in containers {
+        let name_hit = c.names.as_ref().is_some_and(|names| {
+            names
+                .iter()
+                .any(|n| n.trim_start_matches('/').to_ascii_lowercase().contains(&needle))
+        });
+        let img_hit = c
+            .image
+            .as_deref()
+            .is_some_and(|img| img.to_ascii_lowercase().contains(&needle));
+        let compose_hit = c.labels.as_ref().is_some_and(|lbls| {
+            lbls.get("com.docker.compose.project")
+                .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+                || lbls
+                    .get("com.docker.compose.service")
+                    .is_some_and(|v| v.to_ascii_lowercase().contains(&needle))
+        });
+        if name_hit || img_hit || compose_hit {
             ids.push(c.id.as_str());
         }
     }

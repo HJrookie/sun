@@ -6,7 +6,7 @@ pub mod unix_http;
 
 use api::{
     ContainerInspect, ContainerSummary, ContainerTop, build_container_detail,
-    match_all_containers_by_sockets, match_container_by_port, parse_container_top,
+    match_all_containers_by_sockets, match_containers_by_name, match_container_by_port, parse_container_top,
     parse_docker_proxy_cmdline,
 };
 use discovery::{SocketCandidate, discover_runtime_sockets};
@@ -150,6 +150,59 @@ impl RuntimeProvider for DockerProvider {
 
             let mut results = Vec::new();
             for cid in matched_ids {
+                if let Ok(detail) =
+                    fetch_full_container(&cand.path, cand.runtime_label, cid, deadline)
+                {
+                    results.push(detail);
+                }
+            }
+            if !results.is_empty() {
+                return Ok(results);
+            }
+        }
+
+        if let Some(err) = last_perm_err {
+            return Err(err);
+        }
+        Ok(Vec::new())
+    }
+
+    fn inspect_by_name(
+        &self,
+        name: &str,
+        budget: Duration,
+    ) -> Result<Vec<ContainerDetail>, ProviderError> {
+        let deadline = Instant::now() + budget;
+        let mut last_perm_err: Option<ProviderError> = None;
+
+        for cand in &self.candidates {
+            if !cand.path.exists() {
+                continue;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(ProviderError::Timeout);
+            };
+            let containers_bytes = match unix_get_json(&cand.path, "/containers/json", rem) {
+                Ok(b) => b,
+                Err(HttpError::NotFound) => continue,
+                Err(HttpError::PermissionDenied(m)) => {
+                    last_perm_err = Some(ProviderError::PermissionDenied(m));
+                    continue;
+                }
+                Err(HttpError::Timeout) => return Err(ProviderError::Timeout),
+                Err(_) => continue,
+            };
+
+            let summaries: Vec<ContainerSummary> = serde_json::from_slice(&containers_bytes)
+                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+
+            let matched_ids = match_containers_by_name(&summaries, name);
+            if matched_ids.is_empty() {
+                continue;
+            }
+
+            let mut results = Vec::new();
+            for cid in matched_ids.into_iter().take(6) {
                 if let Ok(detail) =
                     fetch_full_container(&cand.path, cand.runtime_label, cid, deadline)
                 {

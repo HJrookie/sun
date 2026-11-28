@@ -326,6 +326,66 @@ pub fn query_active_sockets() -> std::io::Result<Vec<KernelSocket>> {
     Ok(Vec::new())
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixSocketEntry {
+    pub inode: u32,
+    pub path: String,
+}
+
+/// 解析 /proc/net/unix 提取带有绑定路径的 Unix Domain Socket Inode（如 /var/run/docker.sock）
+pub fn parse_proc_net_unix(bytes: &[u8]) -> Vec<UnixSocketEntry> {
+    let mut out = Vec::new();
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return out;
+    };
+    for line in text.lines().skip(1) {
+        let mut parts = line.split_whitespace();
+        // Num RefCount Protocol Flags Type St Inode [Path...]
+        let Some(_) = parts.next() else { continue };
+        let Some(_) = parts.next() else { continue };
+        let Some(_) = parts.next() else { continue };
+        let Some(_) = parts.next() else { continue };
+        let Some(_) = parts.next() else { continue };
+        let Some(_) = parts.next() else { continue };
+        let Some(inode_str) = parts.next() else { continue };
+        let Ok(inode) = inode_str.parse::<u32>() else { continue };
+        if inode == 0 {
+            continue;
+        }
+        let rest_path: Vec<&str> = parts.collect();
+        if rest_path.is_empty() {
+            continue;
+        }
+        out.push(UnixSocketEntry {
+            inode,
+            path: rest_path.join(" "),
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub fn find_unix_socket_inodes_by_path(raw_path: &str, canonical_path: Option<&str>) -> Vec<u32> {
+    let Ok(bytes) = std::fs::read("/proc/net/unix") else {
+        return Vec::new();
+    };
+    parse_proc_net_unix(&bytes)
+        .into_iter()
+        .filter(|e| {
+            e.path == raw_path
+                || canonical_path.is_some_and(|cp| e.path == cp)
+                || e.path.strip_prefix('@').is_some_and(|abs| abs == raw_path)
+        })
+        .map(|e| e.inode)
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn find_unix_socket_inodes_by_path(_raw_path: &str, _canonical_path: Option<&str>) -> Vec<u32> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,5 +408,14 @@ mod tests {
         assert_eq!(socks[0].remote_port, 3306);
         assert_eq!(socks[0].state, TCP_ESTABLISHED);
         assert_eq!(socks[0].inode, 54321);
+    }
+
+    #[test]
+    fn parses_proc_net_unix_entries() {
+        let sample = "Num       RefCount Protocol Flags    Type St Inode Path\n00000000: 00000002 00000000 00010000 0001 01 12345 /run/docker.sock\n00000000: 00000003 00000000 00000000 0001 03 12346\n";
+        let list = parse_proc_net_unix(sample.as_bytes());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].inode, 12345);
+        assert_eq!(list[0].path, "/run/docker.sock");
     }
 }

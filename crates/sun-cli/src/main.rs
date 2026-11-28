@@ -4,14 +4,28 @@ use clap::Parser;
 use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::Duration;
+use sun_core::query::parse_target_arg;
 use sun_core::traits::RuntimeProvider;
 use sun_provider_docker::DockerProvider;
+use sun_render::RenderOptions;
 
 #[derive(Parser, Debug)]
-#[command(name = "sun", version, about = "Illuminate what's running on your Linux box")]
+#[command(
+    name = "sun",
+    version,
+    about = "Illuminate what's running on your Linux box"
+)]
 struct Cli {
-    /// 目标端口号（例如 8080 或 :8080）
-    target: String,
+    /// 查询目标：端口(8080 / :8080)、PID(1521 / pid:1521)、服务或容器名(nginx)、文件或Socket路径(/var/log/app.log)
+    target: Option<String>,
+
+    /// 展开超长命令行与完整内部进程列表
+    #[arg(long)]
+    full: bool,
+
+    /// 输出脱敏的 Markdown 排障报告（适合贴群或问 AI）
+    #[arg(long, conflicts_with = "json")]
+    md: bool,
 
     /// 输出稳定版本号的 JSON 格式
     #[arg(long)]
@@ -22,23 +36,50 @@ struct Cli {
     timings: bool,
 }
 
+fn print_quick_start() {
+    println!(
+        "\
+☀️  sun — 一束光照亮 Linux 进程生态
+
+用法: sun <TARGET> [OPTIONS]
+
+智能查询示例（无需记忆子命令）:
+  sun 8080                  查端口占用、启动链、容器穿透与邻接拓扑
+  sun :8080                 强制按端口号查询
+  sun 1521                  自动识别 PID（无端口进程同样秒查）
+  sun pid:1521              强制按 PID 查询
+  sun nginx                 模糊匹配进程名、Systemd 服务或 Docker 容器
+  sun /var/log/app.log      反查谁占用着文件（含已删除未释放句柄）
+  sun /var/run/docker.sock  反查 Unix Domain Socket 监听进程
+
+常用选项:
+  --full                    展开被折叠的超长命令行
+  --md                      导出脱敏 Markdown 排障报告
+  --json                    输出结构化 JSON（供脚本 / 未来 Web UI 使用）
+  --timings                 打印各阶段微秒级耗时"
+    );
+}
+
 fn main() {
     let cli = Cli::parse();
-    let cleaned = cli.target.trim().trim_start_matches(':');
 
-    let Ok(port) = cleaned.parse::<u16>() else {
-        eprintln!(
-            "当前原型支持端口号直查（例如 `sun 8080`），收到: {}",
-            cli.target
-        );
-        std::process::exit(2);
+    let Some(raw_target) = cli.target else {
+        print_quick_start();
+        return;
     };
 
-    // 依赖注入组装点：未来只需往此 Vec 追加新的 Provider（如 Containerd / Systemd）
+    let query = match parse_target_arg(&raw_target) {
+        Ok(q) => q,
+        Err(msg) => {
+            eprintln!("参数错误: {msg}");
+            std::process::exit(2);
+        }
+    };
+
     let providers: Vec<Arc<dyn RuntimeProvider>> = vec![Arc::new(DockerProvider::auto_discover())];
 
-    let report = sun_core::inspect_port_with_providers(
-        port,
+    let report = sun_core::inspect_target_with_providers(
+        query,
         &providers,
         Duration::from_millis(120),
     );
@@ -48,8 +89,18 @@ fn main() {
 
     let res = if cli.json {
         sun_render::render_json(&report, stdout.lock())
+    } else if cli.md {
+        sun_render::render_markdown(&report, cli.full, stdout.lock())
     } else {
-        sun_render::render_terminal(&report, cli.timings, use_color, stdout.lock())
+        sun_render::render_terminal(
+            &report,
+            RenderOptions {
+                show_timings: cli.timings,
+                full: cli.full,
+                use_color,
+            },
+            stdout.lock(),
+        )
     };
 
     if let Err(e) = res {

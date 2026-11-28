@@ -391,6 +391,8 @@ mod linux {
             origin,
             lineage,
             container_id: None,
+            collapsed_worker_pids: Vec::new(),
+            matched_fds: Vec::new(),
             vitals,
             network: None,
         })
@@ -755,7 +757,7 @@ mod linux {
         chain
     }
 
-    fn read_at_into(dir_fd: &OwnedFd, name: &std::ffi::CStr, out: &mut Vec<u8>) -> Option<()> {
+    pub(crate) fn read_at_into(dir_fd: &OwnedFd, name: &std::ffi::CStr, out: &mut Vec<u8>) -> Option<()> {
         out.clear();
         let fd = openat(dir_fd, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
         let mut tmp = [0u8; 4096];
@@ -779,13 +781,13 @@ mod linux {
         readlink_path(dir_fd, name)
     }
 
-    fn readlink_path(dir_fd: &OwnedFd, name: &std::ffi::CStr) -> Option<String> {
+    pub(crate) fn readlink_path(dir_fd: &OwnedFd, name: &std::ffi::CStr) -> Option<String> {
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let (bytes, _) = readlinkat_raw(dir_fd, name, &mut buf[..]).ok()?;
         Some(sanitize_terminal(&String::from_utf8_lossy(bytes)))
     }
 
-    fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
+    pub(crate) fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
         if bytes.is_empty() {
             return None;
         }
@@ -805,6 +807,8 @@ pub use linux::{
     collect_pid_socket_inodes, collect_process_detail, find_container_processes,
     find_pids_by_inodes, read_pid_net_sockets, shares_self_netns, sum_pids_rss_bytes,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{parse_ascii_u32, read_at_into, readlink_path};
 
 #[cfg(not(target_os = "linux"))]
 pub fn find_container_processes(

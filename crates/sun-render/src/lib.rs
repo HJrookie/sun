@@ -7,17 +7,152 @@ use sun_model::{
     ProcessVitals, SocketProto,
 };
 
+#[derive(Debug, Clone, Copy)]
+pub struct RenderOptions {
+    pub show_timings: bool,
+    pub full: bool,
+    pub use_color: bool,
+}
+
 pub fn render_json(report: &EcosystemReport, mut out: impl Write) -> std::io::Result<()> {
     serde_json::to_writer_pretty(&mut out, report)?;
     writeln!(out)
 }
 
-pub fn render_terminal(
+pub fn render_markdown(
     report: &EcosystemReport,
-    show_timings: bool,
-    use_color: bool,
+    full: bool,
     mut out: impl Write,
 ) -> std::io::Result<()> {
+    writeln!(out, "# ☀️ SUN X-Ray Diagnostic Report: `{}`\n", report.query)?;
+
+    if !report.sockets.is_empty() {
+        writeln!(out, "## Listening Sockets")?;
+        for s in &report.sockets {
+            let p = match s.proto {
+                SocketProto::Tcp => "TCP",
+                SocketProto::Udp => "UDP",
+            };
+            writeln!(
+                out,
+                "- `{p} {}:{}` (inode=`{}`, uid=`{}`)",
+                s.local_addr, s.local_port, s.inode, s.uid
+            )?;
+        }
+        writeln!(out)?;
+    }
+
+    for p in &report.processes {
+        let cmd = format_cmdline_with_limit(&p.cmdline, full, 240);
+        writeln!(out, "## Process PID {} (`{}`)", p.pid, p.comm)?;
+        writeln!(out, "- **Origin**: `{:?}`", p.origin)?;
+        writeln!(out, "- **User**: `uid={}` / `euid={}`", p.uid, p.euid)?;
+        writeln!(out, "- **Command**: `{}`", cmd)?;
+        if let Some(cwd) = &p.cwd {
+            writeln!(out, "- **Workdir**: `{}`", cwd)?;
+        }
+        if let Some(exe) = &p.exe {
+            let del = if p.exe_deleted { " *(DELETED)*" } else { "" };
+            writeln!(out, "- **Binary**: `{}`{}", exe, del)?;
+        }
+        if !p.collapsed_worker_pids.is_empty() {
+            writeln!(
+                out,
+                "- **Child Workers**: {} collapsed",
+                p.collapsed_worker_pids.len()
+            )?;
+        }
+        if !p.matched_fds.is_empty() {
+            for mfd in &p.matched_fds {
+                writeln!(out, "- **Matched Handle**: `{mfd}`")?;
+            }
+        }
+        if !p.lineage.is_empty() {
+            let chain: Vec<String> = p
+                .lineage
+                .iter()
+                .map(|n| format!("`{}({})`", n.comm, n.pid))
+                .collect();
+            writeln!(out, "- **Lineage**: {}", chain.join(" ➔ "))?;
+        }
+        if let Some(v) = &p.vitals {
+            let mem = v.rss_bytes.map(format_bytes).unwrap_or("-".into());
+            let up = v.uptime_secs.map(format_uptime).unwrap_or("-".into());
+            let fd = match (v.fd_open, v.fd_soft_limit) {
+                (Some(o), Some(l)) => format!("{o}/{l}"),
+                (Some(o), None) => format!("{o}/unlimited"),
+                _ => "-".into(),
+            };
+            writeln!(
+                out,
+                "- **Vitals**: MEM `{mem}`, Uptime `{up}`, Threads `{}`, FDs `{fd}`, State `{}`",
+                v.threads.map(|t| t.to_string()).unwrap_or("-".into()),
+                v.state
+            )?;
+        }
+        if let Some(net) = &p.network {
+            if !net.outbound_peers.is_empty() {
+                writeln!(out, "- **Outbound Neighbors**:")?;
+                for peer in &net.outbound_peers {
+                    let target_desc = match &peer.local_peer {
+                        Some(lp) => lp
+                            .container_name
+                            .as_ref()
+                            .map(|cn| format!("Docker `{cn}`"))
+                            .unwrap_or_else(|| format!("`{}` (PID {})", lp.comm, lp.pid)),
+                        None => "remote".into(),
+                    };
+                    writeln!(
+                        out,
+                        "  - `{}:{}` ×{} ({}) ➔ {}",
+                        peer.remote_addr,
+                        peer.remote_port,
+                        peer.active_count,
+                        peer.state_summary,
+                        target_desc
+                    )?;
+                }
+            }
+        }
+        writeln!(out)?;
+    }
+
+    for c in &report.containers {
+        writeln!(
+            out,
+            "## Container `{}` (`{}` · `{}`)",
+            c.name, c.runtime, c.id
+        )?;
+        writeln!(out, "- **Image**: `{}` (`{}`)", c.image, c.status)?;
+        if let Some(rss) = c.aggregate_rss_bytes {
+            writeln!(out, "- **Total RSS**: `{}`", format_bytes(rss))?;
+        }
+        if !c.ports.is_empty() {
+            let ps: Vec<String> = c
+                .ports
+                .iter()
+                .map(|pm| format!("{}:{}->{}/{}", pm.host_ip, pm.host_port, pm.container_port, pm.proto))
+                .collect();
+            writeln!(out, "- **Ports**: {}", ps.join(", "))?;
+        }
+        if !c.internal_processes.is_empty() {
+            writeln!(out, "- **Internal Processes**:")?;
+            for ip in c.internal_processes.iter().take(if full { 32 } else { 6 }) {
+                writeln!(out, "  - PID {} `[{}]`: `{}`", ip.host_pid, ip.comm, ip.cmdline)?;
+            }
+        }
+        writeln!(out)?;
+    }
+
+    Ok(())
+}
+
+pub fn render_terminal(
+    report: &EcosystemReport,
+    opts: RenderOptions,
+    mut out: impl Write,
+) -> std::io::Result<()> {
+    let use_color = opts.use_color;
     let (bold, cyan, green, yellow, red, dim, reset) = if use_color {
         ("\x1b[1m", "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[2m", "\x1b[0m")
     } else {
@@ -34,8 +169,17 @@ pub fn render_terminal(
         "{dim}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{reset}"
     )?;
 
-    if report.sockets.is_empty() && report.processes.is_empty() && report.containers.is_empty() {
-        writeln!(out, "未发现监听在 {} 上的活动 Socket 或进程。", report.query)?;
+    let has_ambiguous = report
+        .hints
+        .iter()
+        .any(|h| matches!(h, DiagnosticHint::AmbiguousMatches { .. }));
+
+    if report.sockets.is_empty()
+        && report.processes.is_empty()
+        && report.containers.is_empty()
+        && !has_ambiguous
+    {
+        writeln!(out, "未发现与 {} 匹配的活动端口、进程或容器。", report.query)?;
     }
 
     for sock in &report.sockets {
@@ -74,7 +218,25 @@ pub fn render_terminal(
             "⚙️  PID: {bold}{}{reset} (PPID {})  │  UID/EUID: {}/{}  │  Comm: {}",
             proc_info.pid, proc_info.ppid, proc_info.uid, proc_info.euid, proc_info.comm
         )?;
-        writeln!(out, "   Command: {bold}{}{reset}", proc_info.cmdline)?;
+        let cmd_view = format_cmdline_with_limit(&proc_info.cmdline, opts.full, 200);
+        writeln!(out, "   Command: {bold}{}{reset}", cmd_view)?;
+
+        if !proc_info.collapsed_worker_pids.is_empty() {
+            let w_span = format_pid_span(&proc_info.collapsed_worker_pids);
+            writeln!(
+                out,
+                "   Workers: (+{} child workers folded  {dim}PIDs: {}{reset})",
+                proc_info.collapsed_worker_pids.len(),
+                w_span
+            )?;
+        }
+
+        if !proc_info.matched_fds.is_empty() {
+            for (i, mfd) in proc_info.matched_fds.iter().enumerate() {
+                let prefix = if i == 0 { "📂 Matched: " } else { "           " };
+                writeln!(out, "{prefix}{cyan}{mfd}{reset}")?;
+            }
+        }
         if let Some(cwd) = &proc_info.cwd {
             writeln!(out, "   Workdir: {}", cwd)?;
         }
@@ -104,14 +266,15 @@ pub fn render_terminal(
         }
 
         if let Some(net) = &proc_info.network {
-            render_network_section(net, use_color, &mut out)?;
+            let force_show_listen = report.sockets.is_empty() && !net.listening.is_empty();
+            render_network_section(net, force_show_listen, "", use_color, &mut out)?;
         }
 
         if let Some(cid) = &proc_info.container_id {
             if let Some(c) = report.containers.iter().find(|x| &x.full_id == cid) {
                 if rendered_containers.insert(c.full_id.clone()) {
                     writeln!(out)?;
-                    render_container_card(c, None, use_color, &mut out)?;
+                    render_container_card(c, None, opts.full, use_color, &mut out)?;
                 }
             }
         }
@@ -139,6 +302,7 @@ pub fn render_terminal(
             } else {
                 Some(&proxy_pids)
             },
+            opts.full,
             use_color,
             &mut out,
         )?;
@@ -146,6 +310,28 @@ pub fn render_terminal(
 
     for hint in &report.hints {
         match hint {
+            DiagnosticHint::SameNumberPidExists { pid } => {
+                writeln!(
+                    out,
+                    "\n{cyan}💡 提示: 本机同时存在 PID {pid}，如需查看该进程请运行 `sun pid:{pid}`。{reset}"
+                )?;
+            }
+            DiagnosticHint::AmbiguousMatches { total, candidates } => {
+                writeln!(
+                    out,
+                    "\n{yellow}🔍 共匹配到 {} 个独立目标（为防刷屏已自动收口），请精确锁定其中一个：{reset}",
+                    total
+                )?;
+                for c in candidates {
+                    let sum = truncate_chars(&c.summary, 90)
+                        .map(|(head, _)| format!("{head}…"))
+                        .unwrap_or_else(|| c.summary.clone());
+                    writeln!(out, "   • {bold}{:<28}{reset}  {dim}{}{reset}", c.label, sum)?;
+                }
+                if let Some(first_pid) = candidates.iter().find_map(|c| c.pid) {
+                    writeln!(out, "   {dim}示例: `sun pid:{first_pid}`{reset}")?;
+                }
+            }
             DiagnosticHint::HighFdPressure {
                 pid,
                 comm,
@@ -172,7 +358,7 @@ pub fn render_terminal(
                 )?;
             }
             DiagnosticHint::PermissionDeniedProcesses { skipped_count } => {
-                if report.containers.is_empty() {
+                if report.containers.is_empty() && report.processes.is_empty() && !has_ambiguous {
                     writeln!(
                         out,
                         "\n{yellow}🔒 提示: 有 {} 个进程因缺少权限（如 CAP_SYS_PTRACE 或非 root）被跳过，可尝试 `sudo sun {}` 获取完整视图。{reset}",
@@ -206,7 +392,7 @@ pub fn render_terminal(
         }
     }
 
-    if show_timings {
+    if opts.show_timings {
         let t = &report.timings;
         writeln!(
             out,
@@ -281,6 +467,8 @@ fn render_vitals_line(
 
 fn render_network_section(
     net: &NetworkContext,
+    force_show_listen: bool,
+    indent: &str,
     use_color: bool,
     mut out: impl Write,
 ) -> std::io::Result<()> {
@@ -290,7 +478,7 @@ fn render_network_section(
         ("", "", "", "", "")
     };
 
-    if net.listening.len() > 1 || net.inbound_active_count > 0 {
+    if force_show_listen || net.listening.len() > 1 || net.inbound_active_count > 0 {
         let mut ports: Vec<String> = net
             .listening
             .iter()
@@ -303,16 +491,20 @@ fn render_network_section(
             })
             .collect();
         ports.dedup();
+        let listen_part = if ports.is_empty() {
+            "none".to_string()
+        } else {
+            ports.join(", ")
+        };
         writeln!(
             out,
-            "📡 Sockets: Listen [{}] │ Inbound Active: {} conns",
-            ports.join(", "),
-            net.inbound_active_count
+            "{indent}📡 Sockets: Listen [{}] │ Inbound Active: {} conns",
+            listen_part, net.inbound_active_count
         )?;
     }
 
     if !net.outbound_peers.is_empty() {
-        writeln!(out, "🔀 {bold}Outbound Neighbors (出站连接拓扑):{reset}")?;
+        writeln!(out, "{indent}🔀 {bold}Outbound Neighbors (出站连接拓扑):{reset}")?;
         for peer in &net.outbound_peers {
             let proto = match peer.proto {
                 SocketProto::Tcp => "TCP",
@@ -343,7 +535,7 @@ fn render_network_section(
 
             writeln!(
                 out,
-                "   ➔ {} {:<21}  ×{} {:<11}  │  {}",
+                "{indent}   ➔ {} {:<21}  ×{} {:<11}  │  {}",
                 proto,
                 format!("{}:{}", peer.remote_addr, peer.remote_port),
                 peer.active_count,
@@ -366,6 +558,7 @@ fn is_host_proxy_process(p: &ProcessDetail) -> bool {
 fn render_container_card(
     c: &ContainerDetail,
     proxy_pids: Option<&[String]>,
+    full: bool,
     use_color: bool,
     mut out: impl Write,
 ) -> std::io::Result<()> {
@@ -441,20 +634,17 @@ fn render_container_card(
             }
         }
         for (comm, cmdline, pids) in groups {
+            let cmd_view = format_cmdline_with_limit(cmdline, full, 160);
             if pids.len() == 1 {
-                writeln!(out, "      • PID {bold}{}{reset} [{}]: {}", pids[0], comm, cmdline)?;
+                writeln!(out, "      • PID {bold}{}{reset} [{}]: {}", pids[0], comm, cmd_view)?;
             } else {
-                let pid_span = if pids.len() <= 4 {
-                    pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
-                } else {
-                    format!("{}..{}", pids[0], pids[pids.len() - 1])
-                };
+                let pid_span = format_pid_span(&pids);
                 writeln!(
                     out,
                     "      • {bold}×{}{reset} [{}]: {}  {dim}(PIDs: {}){reset}",
                     pids.len(),
                     comm,
-                    cmdline,
+                    cmd_view,
                     pid_span
                 )?;
             }
@@ -464,16 +654,48 @@ fn render_container_card(
     }
 
     if let Some(net) = &c.network {
-        render_network_section(net, use_color, &mut out)?;
+        render_network_section(net, true, "   ", use_color, &mut out)?;
     }
 
     if let Some(proxies) = proxy_pids {
         writeln!(out, "   {dim}Host Proxy: {} (已自动穿透){reset}", proxies.join(", "))?;
     } else {
-        writeln!(out, "   {dim}Mode: 端口直查穿透 (Port-Matched){reset}")?;
+        writeln!(out, "   {dim}Mode: 容器直连 / 端口匹配穿透{reset}")?;
     }
 
     Ok(())
+}
+
+fn format_pid_span(pids: &[u32]) -> String {
+    if pids.len() <= 4 {
+        pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+    } else {
+        format!("{}..{}", pids[0], pids[pids.len() - 1])
+    }
+}
+
+fn format_cmdline_with_limit(cmdline: &str, full: bool, max_chars: usize) -> String {
+    if full {
+        return cmdline.to_string();
+    }
+    match truncate_chars(cmdline, max_chars) {
+        Some((head, total)) => format!("{head}… [共 {total} 字符，加 --full 展开]"),
+        None => cmdline.to_string(),
+    }
+}
+
+/// UTF-8 字符边界安全截断，永不因中文字符半截切分 panic
+fn truncate_chars(s: &str, max_chars: usize) -> Option<(&str, usize)> {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return None;
+    }
+    let byte_end = s
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len());
+    Some((&s[..byte_end], total))
 }
 
 fn format_bytes(bytes: u64) -> String {

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod procfs;
+pub mod query;
 pub mod sanitize;
 pub mod sock_diag;
 pub mod topology;
@@ -12,8 +13,8 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "linux")]
-use sun_model::ContainerDetail;
-use sun_model::{DiagnosticHint, EcosystemReport, PhaseTimings};
+use sun_model::{ContainerDetail, DisambiguationCandidate, ProcessDetail};
+use sun_model::{DiagnosticHint, EcosystemReport, PhaseTimings, TargetQuery};
 #[cfg(target_os = "linux")]
 use traits::ProbeInput;
 use traits::RuntimeProvider;
@@ -27,20 +28,27 @@ pub fn inspect_port_with_providers(
     providers: &[Arc<dyn RuntimeProvider>],
     provider_budget: Duration,
 ) -> EcosystemReport {
+    inspect_target_with_providers(TargetQuery::Port(port), providers, provider_budget)
+}
+
+pub fn inspect_target_with_providers(
+    query: TargetQuery,
+    providers: &[Arc<dyn RuntimeProvider>],
+    provider_budget: Duration,
+) -> EcosystemReport {
     let total_start = Instant::now();
-    let mut hints = Vec::new();
 
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (providers, provider_budget);
-        hints.push(DiagnosticHint::NonLinuxHost);
+        let query_label = format_query_label(&query);
         return EcosystemReport {
             schema_version: 1,
-            query: format!(":{}", port),
+            query: query_label,
             sockets: Vec::new(),
             processes: Vec::new(),
             containers: Vec::new(),
-            hints,
+            hints: vec![DiagnosticHint::NonLinuxHost],
             timings: PhaseTimings {
                 total_us: total_start.elapsed().as_micros() as u64,
                 ..Default::default()
@@ -50,100 +58,527 @@ pub fn inspect_port_with_providers(
 
     #[cfg(target_os = "linux")]
     {
-        let t_sock = Instant::now();
-        let sockets = match sock_diag::query_sockets_by_port(port) {
-            Ok(s) => s,
-            Err(e) => {
-                hints.push(DiagnosticHint::SocketSubsystemFallback {
-                    reason: e.to_string(),
-                });
-                Vec::new()
+        match query {
+            TargetQuery::Port(port) => {
+                run_port_pipeline(port, false, providers, provider_budget, total_start)
             }
-        };
-        let sock_diag_us = t_sock.elapsed().as_micros() as u64;
-
-        let inodes: Vec<u32> = sockets.iter().map(|s| s.inode).collect();
-
-        let t_scan = Instant::now();
-        let mut matched_pids = Vec::new();
-        if !inodes.is_empty() {
-            if let Ok(scan) = procfs::find_pids_by_inodes(&inodes) {
-                matched_pids = scan.matched_pids;
-                if scan.permission_denied_count > 0 {
-                    hints.push(DiagnosticHint::PermissionDeniedProcesses {
-                        skipped_count: scan.permission_denied_count,
-                    });
+            TargetQuery::AutoNumeric(num) => {
+                if num <= u16::MAX as u32 {
+                    let report = run_port_pipeline(
+                        num as u16,
+                        true,
+                        providers,
+                        provider_budget,
+                        total_start,
+                    );
+                    if report.sockets.is_empty()
+                        && report.processes.is_empty()
+                        && report.containers.is_empty()
+                        && query::pid_exists(num)
+                    {
+                        return run_pid_pipeline(num, providers, provider_budget, total_start);
+                    }
+                    report
+                } else {
+                    run_pid_pipeline(num, providers, provider_budget, total_start)
                 }
             }
-        }
-        let proc_scan_us = t_scan.elapsed().as_micros() as u64;
-
-        let t_enrich = Instant::now();
-        let mut processes: Vec<_> = matched_pids
-            .into_iter()
-            .filter_map(procfs::collect_process_detail)
-            .collect();
-        let enrich_us = t_enrich.elapsed().as_micros() as u64;
-
-        let t_prov = Instant::now();
-        let mut containers: Vec<ContainerDetail> = Vec::new();
-        if !providers.is_empty() {
-            if !processes.is_empty() {
-                run_process_providers(
-                    &mut processes,
-                    &mut containers,
-                    &sockets,
-                    providers,
-                    provider_budget,
-                    &mut hints,
-                );
+            TargetQuery::Pid(pid) => run_pid_pipeline(pid, providers, provider_budget, total_start),
+            TargetQuery::Path(ref raw_path) => {
+                run_path_pipeline(raw_path, providers, provider_budget, total_start)
             }
-            if containers.is_empty() && !sockets.is_empty() {
-                run_socket_fallback_providers(
-                    &sockets,
-                    &mut containers,
-                    providers,
-                    provider_budget,
-                    &mut hints,
-                );
+            TargetQuery::Name(ref keyword) => {
+                run_name_pipeline(keyword, providers, provider_budget, total_start)
             }
-        }
-        let provider_us = t_prov.elapsed().as_micros() as u64;
-
-        // 邻居拓扑与健康预警（在容器穿透之后运行，这样容器内进程也能一起算出内存总和与外部 DB 依赖！）
-        let t_topo = Instant::now();
-        if !processes.is_empty() || !containers.is_empty() {
-            topology::enrich_ecosystem_vitals_and_topology(
-                &mut processes,
-                &mut containers,
-                providers,
-                &mut hints,
-            );
-        }
-        let topology_us = t_topo.elapsed().as_micros() as u64;
-
-        EcosystemReport {
-            schema_version: 1,
-            query: format!(":{}", port),
-            sockets,
-            processes,
-            containers,
-            hints,
-            timings: PhaseTimings {
-                sock_diag_us,
-                proc_scan_us,
-                enrich_us,
-                topology_us,
-                provider_us,
-                total_us: total_start.elapsed().as_micros() as u64,
-            },
         }
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn format_query_label(q: &TargetQuery) -> String {
+    match q {
+        TargetQuery::AutoNumeric(n) => n.to_string(),
+        TargetQuery::Port(p) => format!(":{p}"),
+        TargetQuery::Pid(p) => format!("PID {p}"),
+        TargetQuery::Path(path) => path.clone(),
+        TargetQuery::Name(name) => name.clone(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_port_pipeline(
+    port: u16,
+    check_same_pid_hint: bool,
+    providers: &[Arc<dyn RuntimeProvider>],
+    provider_budget: Duration,
+    total_start: Instant,
+) -> EcosystemReport {
+    let mut hints = Vec::new();
+    let t_sock = Instant::now();
+    let sockets = match sock_diag::query_sockets_by_port(port) {
+        Ok(s) => s,
+        Err(e) => {
+            hints.push(DiagnosticHint::SocketSubsystemFallback {
+                reason: e.to_string(),
+            });
+            Vec::new()
+        }
+    };
+    let sock_diag_us = t_sock.elapsed().as_micros() as u64;
+
+    let inodes: Vec<u32> = sockets.iter().map(|s| s.inode).collect();
+
+    let t_scan = Instant::now();
+    let mut matched_pids = Vec::new();
+    if !inodes.is_empty() {
+        if let Ok(scan) = procfs::find_pids_by_inodes(&inodes) {
+            matched_pids = scan.matched_pids;
+            if scan.permission_denied_count > 0 {
+                hints.push(DiagnosticHint::PermissionDeniedProcesses {
+                    skipped_count: scan.permission_denied_count,
+                });
+            }
+        }
+    }
+    let proc_scan_us = t_scan.elapsed().as_micros() as u64;
+
+    let t_enrich = Instant::now();
+    let mut processes: Vec<_> = matched_pids
+        .into_iter()
+        .filter_map(procfs::collect_process_detail)
+        .collect();
+    let enrich_us = t_enrich.elapsed().as_micros() as u64;
+
+    let t_prov = Instant::now();
+    let mut containers: Vec<ContainerDetail> = Vec::new();
+    if !providers.is_empty() {
+        if !processes.is_empty() {
+            run_process_providers(
+                &mut processes,
+                &mut containers,
+                &sockets,
+                providers,
+                provider_budget,
+                &mut hints,
+            );
+        }
+        if containers.is_empty() && !sockets.is_empty() {
+            run_socket_fallback_providers(
+                &sockets,
+                &mut containers,
+                providers,
+                provider_budget,
+                &mut hints,
+            );
+        }
+    }
+    let provider_us = t_prov.elapsed().as_micros() as u64;
+
+    let t_topo = Instant::now();
+    if !processes.is_empty() || !containers.is_empty() {
+        topology::enrich_ecosystem_vitals_and_topology(
+            &mut processes,
+            &mut containers,
+            providers,
+            &mut hints,
+        );
+    }
+    let topology_us = t_topo.elapsed().as_micros() as u64;
+
+    if check_same_pid_hint
+        && (!sockets.is_empty() || !containers.is_empty())
+        && !processes.iter().any(|p| p.pid == port as u32)
+        && query::pid_exists(port as u32)
+    {
+        hints.push(DiagnosticHint::SameNumberPidExists { pid: port as u32 });
+    }
+
+    EcosystemReport {
+        schema_version: 1,
+        query: format!(":{}", port),
+        sockets,
+        processes,
+        containers,
+        hints,
+        timings: PhaseTimings {
+            sock_diag_us,
+            proc_scan_us,
+            enrich_us,
+            topology_us,
+            provider_us,
+            total_us: total_start.elapsed().as_micros() as u64,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_pid_pipeline(
+    pid: u32,
+    providers: &[Arc<dyn RuntimeProvider>],
+    provider_budget: Duration,
+    total_start: Instant,
+) -> EcosystemReport {
+    let mut hints = Vec::new();
+    let t_enrich = Instant::now();
+    let mut processes: Vec<ProcessDetail> = procfs::collect_process_detail(pid).into_iter().collect();
+    let enrich_us = t_enrich.elapsed().as_micros() as u64;
+
+    let t_prov = Instant::now();
+    let mut containers = Vec::new();
+    if !providers.is_empty() && !processes.is_empty() {
+        run_process_providers(
+            &mut processes,
+            &mut containers,
+            &[],
+            providers,
+            provider_budget,
+            &mut hints,
+        );
+    }
+    let provider_us = t_prov.elapsed().as_micros() as u64;
+
+    let t_topo = Instant::now();
+    if !processes.is_empty() || !containers.is_empty() {
+        topology::enrich_ecosystem_vitals_and_topology(
+            &mut processes,
+            &mut containers,
+            providers,
+            &mut hints,
+        );
+    }
+    let topology_us = t_topo.elapsed().as_micros() as u64;
+
+    EcosystemReport {
+        schema_version: 1,
+        query: format!("PID {pid}"),
+        sockets: Vec::new(),
+        processes,
+        containers,
+        hints,
+        timings: PhaseTimings {
+            sock_diag_us: 0,
+            proc_scan_us: 0,
+            enrich_us,
+            topology_us,
+            provider_us,
+            total_us: total_start.elapsed().as_micros() as u64,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_path_pipeline(
+    raw_path: &str,
+    providers: &[Arc<dyn RuntimeProvider>],
+    provider_budget: Duration,
+    total_start: Instant,
+) -> EcosystemReport {
+    let mut hints = Vec::new();
+    let canonical = std::fs::canonicalize(raw_path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let canonical_ref = canonical.as_deref().filter(|c| *c != raw_path);
+
+    let t_sock = Instant::now();
+    let unix_inodes = sock_diag::find_unix_socket_inodes_by_path(raw_path, canonical_ref);
+    let sock_diag_us = t_sock.elapsed().as_micros() as u64;
+
+    let t_scan = Instant::now();
+    let mut matched_items = Vec::new();
+    if let Ok(scan) = query::find_pids_by_path(raw_path, canonical_ref, &unix_inodes) {
+        matched_items = scan.matched;
+        if scan.permission_denied_count > 0 {
+            hints.push(DiagnosticHint::PermissionDeniedProcesses {
+                skipped_count: scan.permission_denied_count,
+            });
+        }
+    }
+    let proc_scan_us = t_scan.elapsed().as_micros() as u64;
+
+    if matched_items.len() > 6 {
+        let t_enrich = Instant::now();
+        let top_pids: Vec<u32> = matched_items.iter().take(10).map(|(p, _)| *p).collect();
+        let candidates = build_pid_candidates(&top_pids);
+        hints.push(DiagnosticHint::AmbiguousMatches {
+            total: matched_items.len(),
+            candidates,
+        });
+        return EcosystemReport {
+            schema_version: 1,
+            query: raw_path.to_string(),
+            sockets: Vec::new(),
+            processes: Vec::new(),
+            containers: Vec::new(),
+            hints,
+            timings: PhaseTimings {
+                sock_diag_us,
+                proc_scan_us,
+                enrich_us: t_enrich.elapsed().as_micros() as u64,
+                topology_us: 0,
+                provider_us: 0,
+                total_us: total_start.elapsed().as_micros() as u64,
+            },
+        };
+    }
+
+    let t_enrich = Instant::now();
+    let mut processes: Vec<_> = matched_items
+        .into_iter()
+        .filter_map(|(pid, fds)| {
+            let mut d = procfs::collect_process_detail(pid)?;
+            d.matched_fds = fds;
+            Some(d)
+        })
+        .collect();
+    let enrich_us = t_enrich.elapsed().as_micros() as u64;
+
+    let t_prov = Instant::now();
+    let mut containers = Vec::new();
+    if !providers.is_empty() && !processes.is_empty() {
+        run_process_providers(
+            &mut processes,
+            &mut containers,
+            &[],
+            providers,
+            provider_budget,
+            &mut hints,
+        );
+    }
+    let provider_us = t_prov.elapsed().as_micros() as u64;
+
+    let t_topo = Instant::now();
+    if !processes.is_empty() || !containers.is_empty() {
+        topology::enrich_ecosystem_vitals_and_topology(
+            &mut processes,
+            &mut containers,
+            providers,
+            &mut hints,
+        );
+    }
+    let topology_us = t_topo.elapsed().as_micros() as u64;
+
+    EcosystemReport {
+        schema_version: 1,
+        query: raw_path.to_string(),
+        sockets: Vec::new(),
+        processes,
+        containers,
+        hints,
+        timings: PhaseTimings {
+            sock_diag_us,
+            proc_scan_us,
+            enrich_us,
+            topology_us,
+            provider_us,
+            total_us: total_start.elapsed().as_micros() as u64,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_name_pipeline(
+    keyword: &str,
+    providers: &[Arc<dyn RuntimeProvider>],
+    provider_budget: Duration,
+    total_start: Instant,
+) -> EcosystemReport {
+    let mut hints = Vec::new();
+
+    // 1. 并发同时查宿主机 /proc 名字 + Docker/Podman 容器名字
+    let t_scan = Instant::now();
+    let mut containers = Vec::new();
+    let t_prov_start = Instant::now();
+    let prov_rx = if !providers.is_empty() {
+        let (tx, rx) = mpsc::channel();
+        for prov in providers {
+            let tx = tx.clone();
+            let prov = Arc::clone(prov);
+            let kw = keyword.to_string();
+            std::thread::spawn(move || {
+                let res = prov.inspect_by_name(&kw, provider_budget);
+                let _ = tx.send((prov.name().to_string(), res));
+            });
+        }
+        drop(tx);
+        Some(rx)
+    } else {
+        None
+    };
+
+    let mut raw_matches = Vec::new();
+    if let Ok(scan) = query::find_pids_by_name(keyword) {
+        raw_matches = scan.matches;
+        if scan.permission_denied_count > 0 {
+            hints.push(DiagnosticHint::PermissionDeniedProcesses {
+                skipped_count: scan.permission_denied_count,
+            });
+        }
+    }
+    let proc_scan_us = t_scan.elapsed().as_micros() as u64;
+
+    if let Some(rx) = prov_rx {
+        let deadline = t_prov_start + provider_budget;
+        for _ in providers {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                hints.push(DiagnosticHint::EnrichmentTimeout {
+                    budget_ms: provider_budget.as_millis() as u64,
+                });
+                break;
+            };
+            match rx.recv_timeout(rem) {
+                Ok((_, Ok(found))) => {
+                    for c in found {
+                        if !containers.iter().any(|x: &ContainerDetail| x.full_id == c.full_id) {
+                            containers.push(c);
+                        }
+                    }
+                }
+                Ok((pname, Err(e))) => {
+                    hints.push(DiagnosticHint::ProviderWarning {
+                        provider: pname,
+                        message: e.to_string(),
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let provider_us = t_prov_start.elapsed().as_micros() as u64;
+
+    // 2. 剔除已经归属在上面已查出容器内部的宿主 PID，避免容器与内部进程重复渲染
+    let container_pid_set: std::collections::HashSet<u32> = containers
+        .iter()
+        .flat_map(|c| c.internal_processes.iter().map(|ip| ip.host_pid))
+        .chain(containers.iter().filter_map(|c| c.init_host_pid))
+        .collect();
+    raw_matches.retain(|m| !container_pid_set.contains(&m.pid));
+
+    // 3. 把 Master + Workers 自动折叠为一个服务目标
+    let entries: Vec<(u32, u32, String, String)> = raw_matches
+        .into_iter()
+        .map(|m| (m.pid, m.ppid, m.comm, m.cmdline))
+        .collect();
+    let grouped = query::group_worker_trees(&entries);
+
+    let total_targets = grouped.len() + containers.len();
+    // 4. 严格防刷屏准则：如果匹配出超过 4 个互不相关的独立目标，直接转为极简消歧索引！
+    if total_targets > 4 {
+        let t_enrich = Instant::now();
+        let mut candidates = Vec::new();
+        for c in containers.iter().take(5) {
+            candidates.push(DisambiguationCandidate {
+                pid: c.init_host_pid,
+                container_name: Some(c.name.clone()),
+                label: format!("[{}] {}", c.runtime.to_uppercase(), c.name),
+                summary: format!("{} ({})", c.image, c.status),
+            });
+        }
+        for (pid, workers) in grouped.iter().take(10usize.saturating_sub(candidates.len())) {
+            if let Some(p) = procfs::collect_process_detail(*pid) {
+                let extra = if workers.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (+{} workers)", workers.len())
+                };
+                candidates.push(DisambiguationCandidate {
+                    pid: Some(p.pid),
+                    container_name: None,
+                    label: format!("PID {} [{}]{}", p.pid, p.comm, extra),
+                    summary: p.cmdline,
+                });
+            }
+        }
+        hints.push(DiagnosticHint::AmbiguousMatches {
+            total: total_targets,
+            candidates,
+        });
+        return EcosystemReport {
+            schema_version: 1,
+            query: keyword.to_string(),
+            sockets: Vec::new(),
+            processes: Vec::new(),
+            containers: Vec::new(),
+            hints,
+            timings: PhaseTimings {
+                sock_diag_us: 0,
+                proc_scan_us,
+                enrich_us: t_enrich.elapsed().as_micros() as u64,
+                topology_us: 0,
+                provider_us,
+                total_us: total_start.elapsed().as_micros() as u64,
+            },
+        };
+    }
+
+    let t_enrich = Instant::now();
+    let mut processes = Vec::new();
+    for (pid, worker_pids) in grouped {
+        if let Some(mut detail) = procfs::collect_process_detail(pid) {
+            detail.collapsed_worker_pids = worker_pids;
+            processes.push(detail);
+        }
+    }
+    let enrich_us = t_enrich.elapsed().as_micros() as u64;
+
+    // 针对尚未关联容器的少数宿主命中进程（如命中容器 cgroup），再尝试精准挂接容器
+    if !providers.is_empty() && !processes.is_empty() {
+        run_process_providers(
+            &mut processes,
+            &mut containers,
+            &[],
+            providers,
+            provider_budget,
+            &mut hints,
+        );
+    }
+
+    let t_topo = Instant::now();
+    if !processes.is_empty() || !containers.is_empty() {
+        topology::enrich_ecosystem_vitals_and_topology(
+            &mut processes,
+            &mut containers,
+            providers,
+            &mut hints,
+        );
+    }
+    let topology_us = t_topo.elapsed().as_micros() as u64;
+
+    EcosystemReport {
+        schema_version: 1,
+        query: keyword.to_string(),
+        sockets: Vec::new(),
+        processes,
+        containers,
+        hints,
+        timings: PhaseTimings {
+            sock_diag_us: 0,
+            proc_scan_us,
+            enrich_us,
+            topology_us,
+            provider_us,
+            total_us: total_start.elapsed().as_micros() as u64,
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_pid_candidates(pids: &[u32]) -> Vec<DisambiguationCandidate> {
+    pids.iter()
+        .filter_map(|&pid| {
+            let p = procfs::collect_process_detail(pid)?;
+            Some(DisambiguationCandidate {
+                pid: Some(p.pid),
+                container_name: None,
+                label: format!("PID {} [{}]", p.pid, p.comm),
+                summary: p.cmdline,
+            })
+        })
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 fn run_process_providers(
-    processes: &mut [sun_model::ProcessDetail],
+    processes: &mut [ProcessDetail],
     containers: &mut Vec<ContainerDetail>,
     sockets: &[sun_model::SocketEndpoint],
     providers: &[Arc<dyn RuntimeProvider>],

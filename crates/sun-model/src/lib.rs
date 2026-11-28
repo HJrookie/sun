@@ -3,6 +3,17 @@
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TargetQuery {
+    /// 纯数字（1..=65535）：优先按端口探测；若无监听，自动降级转查同名 PID
+    AutoNumeric(u32),
+    Port(u16),
+    Pid(u32),
+    Path(String),
+    Name(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SocketProto {
@@ -137,8 +148,19 @@ pub struct ProcessDetail {
     pub origin: OriginKind,
     pub lineage: Vec<LineageNode>,
     pub container_id: Option<String>,
+    pub collapsed_worker_pids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_fds: Vec<String>,
     pub vitals: Option<ProcessVitals>,
     pub network: Option<NetworkContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DisambiguationCandidate {
+    pub pid: Option<u32>,
+    pub container_name: Option<String>,
+    pub label: String,
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -148,6 +170,11 @@ pub enum DiagnosticHint {
     SocketSubsystemFallback { reason: String },
     ProviderWarning { provider: String, message: String },
     EnrichmentTimeout { budget_ms: u64 },
+    SameNumberPidExists { pid: u32 },
+    AmbiguousMatches {
+        total: usize,
+        candidates: Vec<DisambiguationCandidate>,
+    },
     HighFdPressure {
         pid: u32,
         comm: String,
