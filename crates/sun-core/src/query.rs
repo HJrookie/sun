@@ -66,11 +66,7 @@ pub fn parse_target_arg(raw: &str) -> Result<TargetQuery, String> {
 }
 
 /// 纯函数路径匹配：支持精确文件、目录前缀（防 /var/log 误匹配 /var/log2）及 "(deleted)" 幽灵句柄
-pub fn matches_fs_path(
-    candidate: &str,
-    query_raw: &str,
-    query_canonical: Option<&str>,
-) -> bool {
+pub fn matches_fs_path(candidate: &str, query_raw: &str, query_canonical: Option<&str>) -> bool {
     let clean = candidate.strip_suffix(" (deleted)").unwrap_or(candidate);
     check_single_path(clean, query_raw)
         || query_canonical.is_some_and(|cp| check_single_path(clean, cp))
@@ -409,15 +405,15 @@ mod linux {
                         };
 
                         let mut hits: Vec<String> = Vec::new();
-                        if let Some(exe) = readlink_path(&pid_dir, c"exe") {
-                            if matches_fs_path(&exe, raw_path, canonical_path) {
-                                hits.push(format!("exe ➔ {exe}"));
-                            }
+                        if let Some(exe) = readlink_path(&pid_dir, c"exe")
+                            && matches_fs_path(&exe, raw_path, canonical_path)
+                        {
+                            hits.push(format!("exe ➔ {exe}"));
                         }
-                        if let Some(cwd) = readlink_path(&pid_dir, c"cwd") {
-                            if matches_fs_path(&cwd, raw_path, canonical_path) {
-                                hits.push(format!("cwd ➔ {cwd}"));
-                            }
+                        if let Some(cwd) = readlink_path(&pid_dir, c"cwd")
+                            && matches_fs_path(&cwd, raw_path, canonical_path)
+                        {
+                            hits.push(format!("cwd ➔ {cwd}"));
                         }
 
                         if let Ok(fd_dir) = openat(
@@ -432,19 +428,27 @@ mod linux {
                                 if ft != FileType::Symlink && ft != FileType::Unknown {
                                     continue;
                                 }
-                                match readlinkat_raw(&fd_dir, fd_entry.file_name(), &mut link_buf[..]) {
+                                match readlinkat_raw(
+                                    &fd_dir,
+                                    fd_entry.file_name(),
+                                    &mut link_buf[..],
+                                ) {
                                     Ok((link_bytes, _)) => {
                                         let fd_name = fd_entry.file_name().to_string_lossy();
-                                        if !unix_inodes.is_empty() {
-                                            if let Some(ino) = parse_socket_inode(link_bytes) {
-                                                if unix_inodes.contains(&ino) {
-                                                    hits.push(format!("fd/{fd_name} ➔ unix_socket:[{ino}] ({raw_path})"));
-                                                }
-                                            }
+                                        if !unix_inodes.is_empty()
+                                            && let Some(ino) = parse_socket_inode(link_bytes)
+                                            && unix_inodes.contains(&ino)
+                                        {
+                                            hits.push(format!(
+                                                "fd/{fd_name} ➔ unix_socket:[{ino}] ({raw_path})"
+                                            ));
                                         }
                                         let link_str = String::from_utf8_lossy(link_bytes);
                                         if matches_fs_path(&link_str, raw_path, canonical_path) {
-                                            hits.push(format!("fd/{fd_name} ➔ {}", sanitize_terminal(&link_str)));
+                                            hits.push(format!(
+                                                "fd/{fd_name} ➔ {}",
+                                                sanitize_terminal(&link_str)
+                                            ));
                                         }
                                         if hits.len() >= 3 {
                                             break;
@@ -489,12 +493,24 @@ mod tests {
 
     #[test]
     fn parses_smart_args_correctly() {
-        assert_eq!(parse_target_arg("8080").unwrap(), TargetQuery::AutoNumeric(8080));
+        assert_eq!(
+            parse_target_arg("8080").unwrap(),
+            TargetQuery::AutoNumeric(8080)
+        );
         assert_eq!(parse_target_arg(":8080").unwrap(), TargetQuery::Port(8080));
         assert_eq!(parse_target_arg("tcp:443").unwrap(), TargetQuery::Port(443));
-        assert_eq!(parse_target_arg("pid:1521").unwrap(), TargetQuery::Pid(1521));
-        assert_eq!(parse_target_arg("120000").unwrap(), TargetQuery::Pid(120000));
-        assert_eq!(parse_target_arg("nginx").unwrap(), TargetQuery::Name("nginx".into()));
+        assert_eq!(
+            parse_target_arg("pid:1521").unwrap(),
+            TargetQuery::Pid(1521)
+        );
+        assert_eq!(
+            parse_target_arg("120000").unwrap(),
+            TargetQuery::Pid(120000)
+        );
+        assert_eq!(
+            parse_target_arg("nginx").unwrap(),
+            TargetQuery::Name("nginx".into())
+        );
         assert_eq!(
             parse_target_arg("/var/log/app.log").unwrap(),
             TargetQuery::Path("/var/log/app.log".into())
@@ -503,8 +519,16 @@ mod tests {
 
     #[test]
     fn path_matching_handles_deleted_and_dir_boundaries() {
-        assert!(matches_fs_path("/var/log/app.log (deleted)", "/var/log/app.log", None));
-        assert!(matches_fs_path("/var/log/nginx/access.log", "/var/log", None));
+        assert!(matches_fs_path(
+            "/var/log/app.log (deleted)",
+            "/var/log/app.log",
+            None
+        ));
+        assert!(matches_fs_path(
+            "/var/log/nginx/access.log",
+            "/var/log",
+            None
+        ));
         assert!(!matches_fs_path("/var/log2/app.log", "/var/log", None));
     }
 
@@ -523,8 +547,23 @@ mod tests {
     #[test]
     fn excludes_invoking_shell_matching_self() {
         let ancestors: HashSet<u32> = [50, 1].into_iter().collect();
-        assert!(should_exclude_self_process(50, 51, &ancestors, "sh -c sun nginx"));
-        assert!(!should_exclude_self_process(200, 51, &ancestors, "nginx: master"));
-        assert!(!should_exclude_self_process(50, 51, &ancestors, "/bin/bash"));
+        assert!(should_exclude_self_process(
+            50,
+            51,
+            &ancestors,
+            "sh -c sun nginx"
+        ));
+        assert!(!should_exclude_self_process(
+            200,
+            51,
+            &ancestors,
+            "nginx: master"
+        ));
+        assert!(!should_exclude_self_process(
+            50,
+            51,
+            &ancestors,
+            "/bin/bash"
+        ));
     }
 }

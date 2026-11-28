@@ -176,9 +176,10 @@ pub fn parse_container_top(top: ContainerTop) -> Vec<ContainerProcessSummary> {
         .titles
         .iter()
         .position(|t| t.eq_ignore_ascii_case("PID"));
-    let cmd_col = top.titles.iter().position(|t| {
-        t.eq_ignore_ascii_case("CMD") || t.eq_ignore_ascii_case("COMMAND")
-    });
+    let cmd_col = top
+        .titles
+        .iter()
+        .position(|t| t.eq_ignore_ascii_case("CMD") || t.eq_ignore_ascii_case("COMMAND"));
 
     let (Some(p_idx), Some(c_idx)) = (pid_col, cmd_col) else {
         return Vec::new();
@@ -306,7 +307,6 @@ pub fn match_all_containers_by_sockets<'a>(
     ids
 }
 
-
 pub fn match_containers_by_name<'a>(
     containers: &'a [ContainerSummary],
     keyword: &str,
@@ -315,9 +315,11 @@ pub fn match_containers_by_name<'a>(
     let mut ids = Vec::new();
     for c in containers {
         let name_hit = c.names.as_ref().is_some_and(|names| {
-            names
-                .iter()
-                .any(|n| n.trim_start_matches('/').to_ascii_lowercase().contains(&needle))
+            names.iter().any(|n| {
+                n.trim_start_matches('/')
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+            })
         });
         let img_hit = c
             .image
@@ -384,27 +386,25 @@ pub fn build_container_detail(runtime: &str, inspect: ContainerInspect) -> Conta
     };
 
     let mut ports = Vec::new();
-    if let Some(ns) = inspect.network_settings {
-        if let Some(port_map) = ns.ports {
-            for (cport_proto, bindings_opt) in port_map {
-                let Some((cp_str, proto)) = cport_proto.split_once('/') else {
-                    continue;
-                };
-                let Ok(container_port) = cp_str.parse::<u16>() else {
-                    continue;
-                };
-                if let Some(bindings) = bindings_opt {
-                    for b in bindings {
-                        if let Some(hp) = b.host_port.and_then(|s| s.parse::<u16>().ok()) {
-                            ports.push(PortMapping {
-                                host_ip: sanitize_terminal(
-                                    b.host_ip.as_deref().unwrap_or("0.0.0.0"),
-                                ),
-                                host_port: hp,
-                                container_port,
-                                proto: sanitize_terminal(proto),
-                            });
-                        }
+    if let Some(ns) = inspect.network_settings
+        && let Some(port_map) = ns.ports
+    {
+        for (cport_proto, bindings_opt) in port_map {
+            let Some((cp_str, proto)) = cport_proto.split_once('/') else {
+                continue;
+            };
+            let Ok(container_port) = cp_str.parse::<u16>() else {
+                continue;
+            };
+            if let Some(bindings) = bindings_opt {
+                for b in bindings {
+                    if let Some(hp) = b.host_port.and_then(|s| s.parse::<u16>().ok()) {
+                        ports.push(PortMapping {
+                            host_ip: sanitize_terminal(b.host_ip.as_deref().unwrap_or("0.0.0.0")),
+                            host_port: hp,
+                            container_port,
+                            proto: sanitize_terminal(proto),
+                        });
                     }
                 }
             }
@@ -446,7 +446,54 @@ pub fn build_container_detail(runtime: &str, inspect: ContainerInspect) -> Conta
         internal_processes,
         aggregate_rss_bytes: None,
         network: None,
+        recent_logs: Vec::new(),
     }
+}
+
+/// 解码 Docker Engine `/containers/{id}/logs` 响应：
+/// 自动识别 8 字节多路复用二进制帧头 `[stream_type, 0,0,0, len(be32)]` 或纯 TTY 文本行，并做安全消毒。
+pub fn decode_docker_log_stream(bytes: &[u8]) -> Vec<String> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut multiplexed = false;
+
+    while pos + 8 <= bytes.len() {
+        let stype = bytes[pos];
+        let zero_pad = bytes[pos + 1] == 0 && bytes[pos + 2] == 0 && bytes[pos + 3] == 0;
+        let frame_len = u32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        if (stype == 1 || stype == 2) && zero_pad && pos + 8 + frame_len <= bytes.len() {
+            multiplexed = true;
+            let chunk = String::from_utf8_lossy(&bytes[pos + 8..pos + 8 + frame_len]);
+            for line in chunk.lines() {
+                let clean = sanitize_terminal(line);
+                if !clean.is_empty() {
+                    out.push(clean);
+                }
+            }
+            pos += 8 + frame_len;
+        } else {
+            break;
+        }
+    }
+
+    if multiplexed {
+        return out;
+    }
+
+    // TTY 容器或纯文本日志回退
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .map(sanitize_terminal)
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 #[cfg(test)]
@@ -468,13 +515,32 @@ mod tests {
         let top = ContainerTop {
             titles: vec!["PID".into(), "USER".into(), "TIME".into(), "COMMAND".into()],
             processes: vec![
-                vec!["120".into(), "root".into(), "0:00".into(), "nginx: master process nginx -g daemon off;".into()],
-                vec!["125".into(), "nginx".into(), "0:00".into(), "nginx: worker process".into()],
+                vec![
+                    "120".into(),
+                    "root".into(),
+                    "0:00".into(),
+                    "nginx: master process nginx -g daemon off;".into(),
+                ],
+                vec![
+                    "125".into(),
+                    "nginx".into(),
+                    "0:00".into(),
+                    "nginx: worker process".into(),
+                ],
             ],
         };
         let procs = parse_container_top(top);
         assert_eq!(procs.len(), 2);
         assert_eq!(procs[0].host_pid, 120);
         assert_eq!(procs[0].comm, "nginx");
+    }
+
+    #[test]
+    fn decodes_multiplexed_docker_log_frames() {
+        let mut frame = vec![1, 0, 0, 0, 0, 0, 0, 6];
+        frame.extend_from_slice(b"hello\n");
+        frame.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 5]);
+        frame.extend_from_slice(b"warn\n");
+        assert_eq!(decode_docker_log_stream(&frame), vec!["hello", "warn"]);
     }
 }

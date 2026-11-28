@@ -192,18 +192,18 @@ mod linux {
                         description: "僵尸进程（父进程未回收退出状态）".into(),
                     });
                 }
-                if let (Some(open), Some(soft)) = (v.fd_open, v.fd_soft_limit) {
-                    if soft > 0 {
-                        let pct = ((open as u64).saturating_mul(100) / soft).min(100) as u8;
-                        if pct >= 80 {
-                            hints.push(DiagnosticHint::HighFdPressure {
-                                pid: p.pid,
-                                comm: p.comm.clone(),
-                                fd_open: open,
-                                fd_limit: soft,
-                                percent: pct,
-                            });
-                        }
+                if let (Some(open), Some(soft)) = (v.fd_open, v.fd_soft_limit)
+                    && soft > 0
+                {
+                    let pct = ((open as u64).saturating_mul(100) / soft).min(100) as u8;
+                    if pct >= 80 {
+                        hints.push(DiagnosticHint::HighFdPressure {
+                            pid: p.pid,
+                            comm: p.comm.clone(),
+                            fd_open: open,
+                            fd_limit: soft,
+                            percent: pct,
+                        });
                     }
                 }
             }
@@ -215,13 +215,14 @@ mod linux {
         };
 
         // 收集所有需要分析邻居拓扑的 PID（跳过宿主机纯 proxy，优先穿透容器内部进程）
-        let mut target_pid_analyses: Vec<(
-            usize, // target index
-            bool,  // true = process, false = container
-            Vec<SocketEndpoint>,
-            usize,
-            Vec<OutboundCandidate>,
-        )> = Vec::new();
+        struct TargetNetAnalysis {
+            idx: usize,
+            is_proc: bool,
+            listening: Vec<SocketEndpoint>,
+            inbound: usize,
+            out_cands: Vec<OutboundCandidate>,
+        }
+        let mut target_pid_analyses: Vec<TargetNetAnalysis> = Vec::new();
         let mut all_peer_listen_inodes: HashSet<u32> = HashSet::new();
 
         for (idx, p) in processes.iter().enumerate() {
@@ -239,7 +240,13 @@ mod linux {
             for c in &out_cands {
                 all_peer_listen_inodes.extend(&c.matched_listen_inodes);
             }
-            target_pid_analyses.push((idx, true, listening, inbound, out_cands));
+            target_pid_analyses.push(TargetNetAnalysis {
+                idx,
+                is_proc: true,
+                listening,
+                inbound,
+                out_cands,
+            });
         }
 
         for (c_idx, c) in containers.iter_mut().enumerate() {
@@ -265,7 +272,13 @@ mod linux {
                 for cand in &out_cands {
                     all_peer_listen_inodes.extend(&cand.matched_listen_inodes);
                 }
-                target_pid_analyses.push((c_idx, false, listening, inbound, out_cands));
+                target_pid_analyses.push(TargetNetAnalysis {
+                    idx: c_idx,
+                    is_proc: false,
+                    listening,
+                    inbound,
+                    out_cands,
+                });
             }
         }
 
@@ -295,13 +308,12 @@ mod linux {
                             sockets: peer_socks,
                         };
                         for prov in providers {
-                            if prov.might_handle(&input) {
-                                if let Ok(Some(cd)) =
+                            if prov.might_handle(&input)
+                                && let Ok(Some(cd)) =
                                     prov.inspect_process(&input, Duration::from_millis(40))
-                                {
-                                    container_name = Some(cd.name);
-                                    break;
-                                }
+                            {
+                                container_name = Some(cd.name);
+                                break;
                             }
                         }
                     }
@@ -323,12 +335,17 @@ mod linux {
         }
 
         // 4. 组装写回 ProcessDetail 和 ContainerDetail
-        for (idx, is_proc, listening, inbound, out_cands) in target_pid_analyses {
-            let net_ctx = finalize_network_context(listening, inbound, out_cands, &inode_to_peer);
-            if is_proc {
-                processes[idx].network = Some(net_ctx);
+        for item in target_pid_analyses {
+            let net_ctx = finalize_network_context(
+                item.listening,
+                item.inbound,
+                item.out_cands,
+                &inode_to_peer,
+            );
+            if item.is_proc {
+                processes[item.idx].network = Some(net_ctx);
             } else {
-                containers[idx].network = Some(net_ctx);
+                containers[item.idx].network = Some(net_ctx);
             }
         }
     }

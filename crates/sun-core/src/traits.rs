@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::time::Duration;
-use sun_model::{ContainerDetail, ProcessDetail, SocketEndpoint};
+use sun_model::{ContainerDetail, InitServiceDetail, ProcessDetail, SocketEndpoint};
 
 #[derive(Debug, Clone)]
 pub struct ProbeInput {
@@ -29,7 +29,7 @@ impl fmt::Display for ProviderError {
     }
 }
 
-/// 外部运行时适配器边界（Docker / Podman / Containerd / K8s 等）
+/// 外部容器运行时适配器边界（Docker / Podman / Containerd / K8s 等）
 pub trait RuntimeProvider: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -47,10 +47,35 @@ pub trait RuntimeProvider: Send + Sync {
         budget: Duration,
     ) -> Result<Vec<ContainerDetail>, ProviderError>;
 
-    /// 按名称/镜像/Compose 标签模糊检索容器
     fn inspect_by_name(
         &self,
         name: &str,
         budget: Duration,
     ) -> Result<Vec<ContainerDetail>, ProviderError>;
+
+    /// 仅在用户显式传入 `-l/--logs` 时对最终确认命中的容器拉取末尾日志，避免多余 I/O
+    fn fetch_logs(
+        &self,
+        _container_id: &str,
+        _tail: usize,
+        _budget: Duration,
+    ) -> Result<Vec<String>, ProviderError> {
+        Ok(Vec::new())
+    }
+}
+
+/// 服务管理 / Init 系统适配器边界（Systemd / OpenRC / Runit）
+pub trait InitProvider: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    fn might_handle(&self, process: &ProcessDetail) -> bool;
+
+    /// 返回 `(InitServiceDetail, 最近日志行)`
+    fn inspect(
+        &self,
+        process: &ProcessDetail,
+        include_logs: bool,
+        tail: usize,
+        budget: Duration,
+    ) -> Result<Option<(InitServiceDetail, Vec<String>)>, ProviderError>;
 }

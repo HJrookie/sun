@@ -4,9 +4,11 @@ use clap::Parser;
 use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::Duration;
+use sun_core::InspectOptions;
 use sun_core::query::parse_target_arg;
-use sun_core::traits::RuntimeProvider;
+use sun_core::traits::{InitProvider, RuntimeProvider};
 use sun_provider_docker::DockerProvider;
+use sun_provider_systemd::LinuxInitProvider;
 use sun_render::RenderOptions;
 
 #[derive(Parser, Debug)]
@@ -18,6 +20,10 @@ use sun_render::RenderOptions;
 struct Cli {
     /// 查询目标：端口(8080 / :8080)、PID(1521 / pid:1521)、服务或容器名(nginx)、文件或Socket路径(/var/log/app.log)
     target: Option<String>,
+
+    /// 按需拉取关联容器或 Systemd 服务的最新 15 行日志
+    #[arg(short, long)]
+    logs: bool,
 
     /// 展开超长命令行与完整内部进程列表
     #[arg(long)]
@@ -53,10 +59,14 @@ fn print_quick_start() {
   sun /var/run/docker.sock  反查 Unix Domain Socket 监听进程
 
 常用选项:
+  -l, --logs                附带展示关联服务/容器的末尾 15 行日志
   --full                    展开被折叠的超长命令行
   --md                      导出脱敏 Markdown 排障报告
   --json                    输出结构化 JSON（供脚本 / 未来 Web UI 使用）
-  --timings                 打印各阶段微秒级耗时"
+  --timings                 打印各阶段微秒级耗时
+  工作台与网页版拓扑分析: https://vps-craft.com/sun
+  "
+  
     );
 }
 
@@ -76,12 +86,19 @@ fn main() {
         }
     };
 
-    let providers: Vec<Arc<dyn RuntimeProvider>> = vec![Arc::new(DockerProvider::auto_discover())];
+    let runtime_providers: Vec<Arc<dyn RuntimeProvider>> =
+        vec![Arc::new(DockerProvider::auto_discover())];
+    let init_providers: Vec<Arc<dyn InitProvider>> = vec![Arc::new(LinuxInitProvider::new())];
 
-    let report = sun_core::inspect_target_with_providers(
+    let report = sun_core::inspect_target_full(
         query,
-        &providers,
-        Duration::from_millis(120),
+        &runtime_providers,
+        &init_providers,
+        InspectOptions {
+            provider_budget: Duration::from_millis(120),
+            include_logs: cli.logs,
+            log_tail: 15,
+        },
     );
 
     let stdout = std::io::stdout();

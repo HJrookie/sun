@@ -12,13 +12,13 @@ pub struct SocketCandidate {
 pub fn discover_runtime_sockets() -> Vec<SocketCandidate> {
     let mut list = Vec::new();
 
-    if let Ok(host) = std::env::var("DOCKER_HOST") {
-        if let Some(p) = host.strip_prefix("unix://") {
-            list.push(SocketCandidate {
-                runtime_label: "docker",
-                path: PathBuf::from(p),
-            });
-        }
+    if let Ok(host) = std::env::var("DOCKER_HOST")
+        && let Some(p) = host.strip_prefix("unix://")
+    {
+        list.push(SocketCandidate {
+            runtime_label: "docker",
+            path: PathBuf::from(p),
+        });
     }
 
     // 标准 rootful Docker & Podman

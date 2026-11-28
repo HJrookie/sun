@@ -51,10 +51,7 @@ fn parse_kb_field(rest: &[u8]) -> Option<u64> {
 pub fn parse_limits_nofile(bytes: &[u8]) -> Option<(Option<u64>, Option<u64>)> {
     for line in bytes.split(|&b| b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"Max open files") {
-            let tokens: Vec<&str> = std::str::from_utf8(rest)
-                .ok()?
-                .split_whitespace()
-                .collect();
+            let tokens: Vec<&str> = std::str::from_utf8(rest).ok()?.split_whitespace().collect();
             // 格式: "<soft> <hard> files"
             if tokens.len() >= 2 {
                 let soft = parse_limit_val(tokens[0]);
@@ -133,7 +130,13 @@ mod linux {
     }
 
     fn read_limits(pid_fd: &OwnedFd) -> Option<(Option<u64>, Option<u64>)> {
-        let fd = openat(pid_fd, c"limits", OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+        let fd = openat(
+            pid_fd,
+            c"limits",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
         let mut buf = Vec::with_capacity(2048);
         let mut tmp = [0u8; 2048];
         loop {

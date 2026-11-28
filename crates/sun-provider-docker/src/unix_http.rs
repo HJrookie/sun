@@ -15,7 +15,20 @@ pub enum HttpError {
     HttpStatus(u16, String),
 }
 
-pub fn unix_get_json(sock_path: &Path, req_path: &str, budget: Duration) -> Result<Vec<u8>, HttpError> {
+pub fn unix_get_json(
+    sock_path: &Path,
+    req_path: &str,
+    budget: Duration,
+) -> Result<Vec<u8>, HttpError> {
+    unix_get_bytes(sock_path, req_path, "application/json", budget)
+}
+
+pub fn unix_get_bytes(
+    sock_path: &Path,
+    req_path: &str,
+    accept: &str,
+    budget: Duration,
+) -> Result<Vec<u8>, HttpError> {
     let deadline = Instant::now() + budget;
     let mut stream = UnixStream::connect(sock_path).map_err(|e| match e.kind() {
         ErrorKind::PermissionDenied => HttpError::PermissionDenied(sock_path.display().to_string()),
@@ -31,7 +44,7 @@ pub fn unix_get_json(sock_path: &Path, req_path: &str, budget: Duration) -> Resu
         .map_err(HttpError::Io)?;
 
     let req = format!(
-        "GET {req_path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {req_path} HTTP/1.1\r\nHost: localhost\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).map_err(map_io_err)?;
 
@@ -52,15 +65,15 @@ pub fn unix_get_json(sock_path: &Path, req_path: &str, budget: Duration) -> Resu
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&tmp[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
-                        let hdr_end = pos + 4;
-                        header_end = Some(hdr_end);
-                        let meta = parse_headers(&raw[..pos])?;
-                        status_code = meta.status;
-                        content_length = meta.content_length;
-                        is_chunked = meta.chunked;
-                    }
+                if header_end.is_none()
+                    && let Some(pos) = find_subslice(&raw, b"\r\n\r\n")
+                {
+                    let hdr_end = pos + 4;
+                    header_end = Some(hdr_end);
+                    let meta = parse_headers(&raw[..pos])?;
+                    status_code = meta.status;
+                    content_length = meta.content_length;
+                    is_chunked = meta.chunked;
                 }
                 if let Some(hdr_end) = header_end {
                     let body = &raw[hdr_end..];
@@ -68,10 +81,10 @@ pub fn unix_get_json(sock_path: &Path, req_path: &str, budget: Duration) -> Resu
                         if let Some(decoded) = try_decode_chunked(body) {
                             return check_status(status_code, decoded);
                         }
-                    } else if let Some(cl) = content_length {
-                        if body.len() >= cl {
-                            return check_status(status_code, body[..cl].to_vec());
-                        }
+                    } else if let Some(cl) = content_length
+                        && body.len() >= cl
+                    {
+                        return check_status(status_code, body[..cl].to_vec());
                     }
                 }
                 if raw.len() > 8 * 1024 * 1024 {
@@ -83,7 +96,8 @@ pub fn unix_get_json(sock_path: &Path, req_path: &str, budget: Duration) -> Resu
         }
     }
 
-    let hdr_end = header_end.ok_or_else(|| HttpError::Malformed("incomplete HTTP headers".into()))?;
+    let hdr_end =
+        header_end.ok_or_else(|| HttpError::Malformed("incomplete HTTP headers".into()))?;
     let body = &raw[hdr_end..];
     let payload = if is_chunked {
         try_decode_chunked(body)
@@ -172,7 +186,9 @@ pub fn try_decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
 
         if chunk_size == 0 {
             // 最后一块之后至少有 \r\n 结束标志
-            if body.get(pos..pos + 2) == Some(b"\r\n") || find_subslice(&body[pos..], b"\r\n\r\n").is_some() {
+            if body.get(pos..pos + 2) == Some(b"\r\n")
+                || find_subslice(&body[pos..], b"\r\n\r\n").is_some()
+            {
                 return Some(out);
             }
             return None;
@@ -197,7 +213,10 @@ mod tests {
     #[test]
     fn decodes_multi_chunk_http_body() {
         let raw = b"5\r\nhello\r\n7\r\n world!\r\n0\r\n\r\n";
-        assert_eq!(try_decode_chunked(raw).as_deref(), Some(&b"hello world!"[..]));
+        assert_eq!(
+            try_decode_chunked(raw).as_deref(),
+            Some(&b"hello world!"[..])
+        );
     }
 
     #[test]

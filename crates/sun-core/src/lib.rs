@@ -17,7 +17,24 @@ use sun_model::{ContainerDetail, DisambiguationCandidate, ProcessDetail};
 use sun_model::{DiagnosticHint, EcosystemReport, PhaseTimings, TargetQuery};
 #[cfg(target_os = "linux")]
 use traits::ProbeInput;
-use traits::RuntimeProvider;
+use traits::{InitProvider, RuntimeProvider};
+
+#[derive(Debug, Clone, Copy)]
+pub struct InspectOptions {
+    pub provider_budget: Duration,
+    pub include_logs: bool,
+    pub log_tail: usize,
+}
+
+impl Default for InspectOptions {
+    fn default() -> Self {
+        Self {
+            provider_budget: Duration::from_millis(120),
+            include_logs: false,
+            log_tail: 15,
+        }
+    }
+}
 
 pub fn inspect_port(port: u16) -> EcosystemReport {
     inspect_port_with_providers(port, &[], Duration::from_millis(150))
@@ -28,7 +45,15 @@ pub fn inspect_port_with_providers(
     providers: &[Arc<dyn RuntimeProvider>],
     provider_budget: Duration,
 ) -> EcosystemReport {
-    inspect_target_with_providers(TargetQuery::Port(port), providers, provider_budget)
+    inspect_target_full(
+        TargetQuery::Port(port),
+        providers,
+        &[],
+        InspectOptions {
+            provider_budget,
+            ..Default::default()
+        },
+    )
 }
 
 pub fn inspect_target_with_providers(
@@ -36,13 +61,30 @@ pub fn inspect_target_with_providers(
     providers: &[Arc<dyn RuntimeProvider>],
     provider_budget: Duration,
 ) -> EcosystemReport {
+    inspect_target_full(
+        query,
+        providers,
+        &[],
+        InspectOptions {
+            provider_budget,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn inspect_target_full(
+    query: TargetQuery,
+    runtime_providers: &[Arc<dyn RuntimeProvider>],
+    init_providers: &[Arc<dyn InitProvider>],
+    opts: InspectOptions,
+) -> EcosystemReport {
     let total_start = Instant::now();
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (providers, provider_budget);
+        let _ = (runtime_providers, init_providers, opts);
         let query_label = format_query_label(&query);
-        return EcosystemReport {
+        EcosystemReport {
             schema_version: 1,
             query: query_label,
             sockets: Vec::new(),
@@ -53,22 +95,28 @@ pub fn inspect_target_with_providers(
                 total_us: total_start.elapsed().as_micros() as u64,
                 ..Default::default()
             },
-        };
+        }
     }
 
     #[cfg(target_os = "linux")]
     {
         match query {
-            TargetQuery::Port(port) => {
-                run_port_pipeline(port, false, providers, provider_budget, total_start)
-            }
+            TargetQuery::Port(port) => run_port_pipeline(
+                port,
+                false,
+                runtime_providers,
+                init_providers,
+                opts,
+                total_start,
+            ),
             TargetQuery::AutoNumeric(num) => {
                 if num <= u16::MAX as u32 {
                     let report = run_port_pipeline(
                         num as u16,
                         true,
-                        providers,
-                        provider_budget,
+                        runtime_providers,
+                        init_providers,
+                        opts,
                         total_start,
                     );
                     if report.sockets.is_empty()
@@ -76,20 +124,36 @@ pub fn inspect_target_with_providers(
                         && report.containers.is_empty()
                         && query::pid_exists(num)
                     {
-                        return run_pid_pipeline(num, providers, provider_budget, total_start);
+                        return run_pid_pipeline(
+                            num,
+                            runtime_providers,
+                            init_providers,
+                            opts,
+                            total_start,
+                        );
                     }
                     report
                 } else {
-                    run_pid_pipeline(num, providers, provider_budget, total_start)
+                    run_pid_pipeline(num, runtime_providers, init_providers, opts, total_start)
                 }
             }
-            TargetQuery::Pid(pid) => run_pid_pipeline(pid, providers, provider_budget, total_start),
-            TargetQuery::Path(ref raw_path) => {
-                run_path_pipeline(raw_path, providers, provider_budget, total_start)
+            TargetQuery::Pid(pid) => {
+                run_pid_pipeline(pid, runtime_providers, init_providers, opts, total_start)
             }
-            TargetQuery::Name(ref keyword) => {
-                run_name_pipeline(keyword, providers, provider_budget, total_start)
-            }
+            TargetQuery::Path(ref raw_path) => run_path_pipeline(
+                raw_path,
+                runtime_providers,
+                init_providers,
+                opts,
+                total_start,
+            ),
+            TargetQuery::Name(ref keyword) => run_name_pipeline(
+                keyword,
+                runtime_providers,
+                init_providers,
+                opts,
+                total_start,
+            ),
         }
     }
 }
@@ -109,8 +173,9 @@ fn format_query_label(q: &TargetQuery) -> String {
 fn run_port_pipeline(
     port: u16,
     check_same_pid_hint: bool,
-    providers: &[Arc<dyn RuntimeProvider>],
-    provider_budget: Duration,
+    runtime_providers: &[Arc<dyn RuntimeProvider>],
+    init_providers: &[Arc<dyn InitProvider>],
+    opts: InspectOptions,
     total_start: Instant,
 ) -> EcosystemReport {
     let mut hints = Vec::new();
@@ -130,14 +195,14 @@ fn run_port_pipeline(
 
     let t_scan = Instant::now();
     let mut matched_pids = Vec::new();
-    if !inodes.is_empty() {
-        if let Ok(scan) = procfs::find_pids_by_inodes(&inodes) {
-            matched_pids = scan.matched_pids;
-            if scan.permission_denied_count > 0 {
-                hints.push(DiagnosticHint::PermissionDeniedProcesses {
-                    skipped_count: scan.permission_denied_count,
-                });
-            }
+    if !inodes.is_empty()
+        && let Ok(scan) = procfs::find_pids_by_inodes(&inodes)
+    {
+        matched_pids = scan.matched_pids;
+        if scan.permission_denied_count > 0 {
+            hints.push(DiagnosticHint::PermissionDeniedProcesses {
+                skipped_count: scan.permission_denied_count,
+            });
         }
     }
     let proc_scan_us = t_scan.elapsed().as_micros() as u64;
@@ -151,14 +216,14 @@ fn run_port_pipeline(
 
     let t_prov = Instant::now();
     let mut containers: Vec<ContainerDetail> = Vec::new();
-    if !providers.is_empty() {
+    if !runtime_providers.is_empty() {
         if !processes.is_empty() {
             run_process_providers(
                 &mut processes,
                 &mut containers,
                 &sockets,
-                providers,
-                provider_budget,
+                runtime_providers,
+                opts.provider_budget,
                 &mut hints,
             );
         }
@@ -166,12 +231,20 @@ fn run_port_pipeline(
             run_socket_fallback_providers(
                 &sockets,
                 &mut containers,
-                providers,
-                provider_budget,
+                runtime_providers,
+                opts.provider_budget,
                 &mut hints,
             );
         }
     }
+    run_init_and_logs(
+        &mut processes,
+        &mut containers,
+        runtime_providers,
+        init_providers,
+        opts,
+        &mut hints,
+    );
     let provider_us = t_prov.elapsed().as_micros() as u64;
 
     let t_topo = Instant::now();
@@ -179,7 +252,7 @@ fn run_port_pipeline(
         topology::enrich_ecosystem_vitals_and_topology(
             &mut processes,
             &mut containers,
-            providers,
+            runtime_providers,
             &mut hints,
         );
     }
@@ -195,7 +268,7 @@ fn run_port_pipeline(
 
     EcosystemReport {
         schema_version: 1,
-        query: format!(":{}", port),
+        query: format!(":{port}"),
         sockets,
         processes,
         containers,
@@ -214,27 +287,37 @@ fn run_port_pipeline(
 #[cfg(target_os = "linux")]
 fn run_pid_pipeline(
     pid: u32,
-    providers: &[Arc<dyn RuntimeProvider>],
-    provider_budget: Duration,
+    runtime_providers: &[Arc<dyn RuntimeProvider>],
+    init_providers: &[Arc<dyn InitProvider>],
+    opts: InspectOptions,
     total_start: Instant,
 ) -> EcosystemReport {
     let mut hints = Vec::new();
     let t_enrich = Instant::now();
-    let mut processes: Vec<ProcessDetail> = procfs::collect_process_detail(pid).into_iter().collect();
+    let mut processes: Vec<ProcessDetail> =
+        procfs::collect_process_detail(pid).into_iter().collect();
     let enrich_us = t_enrich.elapsed().as_micros() as u64;
 
     let t_prov = Instant::now();
     let mut containers = Vec::new();
-    if !providers.is_empty() && !processes.is_empty() {
+    if !runtime_providers.is_empty() && !processes.is_empty() {
         run_process_providers(
             &mut processes,
             &mut containers,
             &[],
-            providers,
-            provider_budget,
+            runtime_providers,
+            opts.provider_budget,
             &mut hints,
         );
     }
+    run_init_and_logs(
+        &mut processes,
+        &mut containers,
+        runtime_providers,
+        init_providers,
+        opts,
+        &mut hints,
+    );
     let provider_us = t_prov.elapsed().as_micros() as u64;
 
     let t_topo = Instant::now();
@@ -242,7 +325,7 @@ fn run_pid_pipeline(
         topology::enrich_ecosystem_vitals_and_topology(
             &mut processes,
             &mut containers,
-            providers,
+            runtime_providers,
             &mut hints,
         );
     }
@@ -269,8 +352,9 @@ fn run_pid_pipeline(
 #[cfg(target_os = "linux")]
 fn run_path_pipeline(
     raw_path: &str,
-    providers: &[Arc<dyn RuntimeProvider>],
-    provider_budget: Duration,
+    runtime_providers: &[Arc<dyn RuntimeProvider>],
+    init_providers: &[Arc<dyn InitProvider>],
+    opts: InspectOptions,
     total_start: Instant,
 ) -> EcosystemReport {
     let mut hints = Vec::new();
@@ -334,16 +418,24 @@ fn run_path_pipeline(
 
     let t_prov = Instant::now();
     let mut containers = Vec::new();
-    if !providers.is_empty() && !processes.is_empty() {
+    if !runtime_providers.is_empty() && !processes.is_empty() {
         run_process_providers(
             &mut processes,
             &mut containers,
             &[],
-            providers,
-            provider_budget,
+            runtime_providers,
+            opts.provider_budget,
             &mut hints,
         );
     }
+    run_init_and_logs(
+        &mut processes,
+        &mut containers,
+        runtime_providers,
+        init_providers,
+        opts,
+        &mut hints,
+    );
     let provider_us = t_prov.elapsed().as_micros() as u64;
 
     let t_topo = Instant::now();
@@ -351,7 +443,7 @@ fn run_path_pipeline(
         topology::enrich_ecosystem_vitals_and_topology(
             &mut processes,
             &mut containers,
-            providers,
+            runtime_providers,
             &mut hints,
         );
     }
@@ -378,24 +470,24 @@ fn run_path_pipeline(
 #[cfg(target_os = "linux")]
 fn run_name_pipeline(
     keyword: &str,
-    providers: &[Arc<dyn RuntimeProvider>],
-    provider_budget: Duration,
+    runtime_providers: &[Arc<dyn RuntimeProvider>],
+    init_providers: &[Arc<dyn InitProvider>],
+    opts: InspectOptions,
     total_start: Instant,
 ) -> EcosystemReport {
     let mut hints = Vec::new();
-
-    // 1. 并发同时查宿主机 /proc 名字 + Docker/Podman 容器名字
     let t_scan = Instant::now();
     let mut containers = Vec::new();
     let t_prov_start = Instant::now();
-    let prov_rx = if !providers.is_empty() {
+    let prov_rx = if !runtime_providers.is_empty() {
         let (tx, rx) = mpsc::channel();
-        for prov in providers {
+        for prov in runtime_providers {
             let tx = tx.clone();
             let prov = Arc::clone(prov);
             let kw = keyword.to_string();
+            let budget = opts.provider_budget;
             std::thread::spawn(move || {
-                let res = prov.inspect_by_name(&kw, provider_budget);
+                let res = prov.inspect_by_name(&kw, budget);
                 let _ = tx.send((prov.name().to_string(), res));
             });
         }
@@ -417,18 +509,21 @@ fn run_name_pipeline(
     let proc_scan_us = t_scan.elapsed().as_micros() as u64;
 
     if let Some(rx) = prov_rx {
-        let deadline = t_prov_start + provider_budget;
-        for _ in providers {
+        let deadline = t_prov_start + opts.provider_budget;
+        for _ in runtime_providers {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 hints.push(DiagnosticHint::EnrichmentTimeout {
-                    budget_ms: provider_budget.as_millis() as u64,
+                    budget_ms: opts.provider_budget.as_millis() as u64,
                 });
                 break;
             };
             match rx.recv_timeout(rem) {
                 Ok((_, Ok(found))) => {
                     for c in found {
-                        if !containers.iter().any(|x: &ContainerDetail| x.full_id == c.full_id) {
+                        if !containers
+                            .iter()
+                            .any(|x: &ContainerDetail| x.full_id == c.full_id)
+                        {
                             containers.push(c);
                         }
                     }
@@ -443,9 +538,7 @@ fn run_name_pipeline(
             }
         }
     }
-    let provider_us = t_prov_start.elapsed().as_micros() as u64;
 
-    // 2. 剔除已经归属在上面已查出容器内部的宿主 PID，避免容器与内部进程重复渲染
     let container_pid_set: std::collections::HashSet<u32> = containers
         .iter()
         .flat_map(|c| c.internal_processes.iter().map(|ip| ip.host_pid))
@@ -453,7 +546,6 @@ fn run_name_pipeline(
         .collect();
     raw_matches.retain(|m| !container_pid_set.contains(&m.pid));
 
-    // 3. 把 Master + Workers 自动折叠为一个服务目标
     let entries: Vec<(u32, u32, String, String)> = raw_matches
         .into_iter()
         .map(|m| (m.pid, m.ppid, m.comm, m.cmdline))
@@ -461,7 +553,6 @@ fn run_name_pipeline(
     let grouped = query::group_worker_trees(&entries);
 
     let total_targets = grouped.len() + containers.len();
-    // 4. 严格防刷屏准则：如果匹配出超过 4 个互不相关的独立目标，直接转为极简消歧索引！
     if total_targets > 4 {
         let t_enrich = Instant::now();
         let mut candidates = Vec::new();
@@ -473,7 +564,10 @@ fn run_name_pipeline(
                 summary: format!("{} ({})", c.image, c.status),
             });
         }
-        for (pid, workers) in grouped.iter().take(10usize.saturating_sub(candidates.len())) {
+        for (pid, workers) in grouped
+            .iter()
+            .take(10usize.saturating_sub(candidates.len()))
+        {
             if let Some(p) = procfs::collect_process_detail(*pid) {
                 let extra = if workers.is_empty() {
                     String::new()
@@ -504,7 +598,7 @@ fn run_name_pipeline(
                 proc_scan_us,
                 enrich_us: t_enrich.elapsed().as_micros() as u64,
                 topology_us: 0,
-                provider_us,
+                provider_us: t_prov_start.elapsed().as_micros() as u64,
                 total_us: total_start.elapsed().as_micros() as u64,
             },
         };
@@ -520,24 +614,32 @@ fn run_name_pipeline(
     }
     let enrich_us = t_enrich.elapsed().as_micros() as u64;
 
-    // 针对尚未关联容器的少数宿主命中进程（如命中容器 cgroup），再尝试精准挂接容器
-    if !providers.is_empty() && !processes.is_empty() {
+    if !runtime_providers.is_empty() && !processes.is_empty() {
         run_process_providers(
             &mut processes,
             &mut containers,
             &[],
-            providers,
-            provider_budget,
+            runtime_providers,
+            opts.provider_budget,
             &mut hints,
         );
     }
+    run_init_and_logs(
+        &mut processes,
+        &mut containers,
+        runtime_providers,
+        init_providers,
+        opts,
+        &mut hints,
+    );
+    let provider_us = t_prov_start.elapsed().as_micros() as u64;
 
     let t_topo = Instant::now();
     if !processes.is_empty() || !containers.is_empty() {
         topology::enrich_ecosystem_vitals_and_topology(
             &mut processes,
             &mut containers,
-            providers,
+            runtime_providers,
             &mut hints,
         );
     }
@@ -558,6 +660,71 @@ fn run_name_pipeline(
             provider_us,
             total_us: total_start.elapsed().as_micros() as u64,
         },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_init_and_logs(
+    processes: &mut [ProcessDetail],
+    containers: &mut [ContainerDetail],
+    runtime_providers: &[Arc<dyn RuntimeProvider>],
+    init_providers: &[Arc<dyn InitProvider>],
+    opts: InspectOptions,
+    hints: &mut Vec<DiagnosticHint>,
+) {
+    let budget = if opts.include_logs {
+        opts.provider_budget.max(Duration::from_millis(250))
+    } else {
+        opts.provider_budget
+    };
+
+    if !init_providers.is_empty() {
+        for proc_detail in processes.iter_mut() {
+            if proc_detail.container_id.is_some() {
+                continue;
+            }
+            for iprov in init_providers {
+                if !iprov.might_handle(proc_detail) {
+                    continue;
+                }
+                match iprov.inspect(proc_detail, opts.include_logs, opts.log_tail, budget) {
+                    Ok(Some((init_detail, logs))) => {
+                        proc_detail.init_service = Some(init_detail);
+                        if !logs.is_empty() {
+                            proc_detail.recent_logs = logs;
+                        }
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        hints.push(DiagnosticHint::ProviderWarning {
+                            provider: iprov.name().to_string(),
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if opts.include_logs && !containers.is_empty() && !runtime_providers.is_empty() {
+        for c in containers.iter_mut() {
+            for rprov in runtime_providers {
+                match rprov.fetch_logs(&c.full_id, opts.log_tail, budget) {
+                    Ok(lines) if !lines.is_empty() => {
+                        c.recent_logs = lines;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        hints.push(DiagnosticHint::ProviderWarning {
+                            provider: rprov.name().to_string(),
+                            message: format!("logs: {e}"),
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 

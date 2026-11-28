@@ -184,10 +184,30 @@ mod linux {
 
         let mut results = Vec::new();
         let queries = [
-            (AddressFamily::INET, ipproto::TCP, SocketProto::Tcp, tcp_states),
-            (AddressFamily::INET6, ipproto::TCP, SocketProto::Tcp, tcp_states),
-            (AddressFamily::INET, ipproto::UDP, SocketProto::Udp, u32::MAX),
-            (AddressFamily::INET6, ipproto::UDP, SocketProto::Udp, u32::MAX),
+            (
+                AddressFamily::INET,
+                ipproto::TCP,
+                SocketProto::Tcp,
+                tcp_states,
+            ),
+            (
+                AddressFamily::INET6,
+                ipproto::TCP,
+                SocketProto::Tcp,
+                tcp_states,
+            ),
+            (
+                AddressFamily::INET,
+                ipproto::UDP,
+                SocketProto::Udp,
+                u32::MAX,
+            ),
+            (
+                AddressFamily::INET6,
+                ipproto::UDP,
+                SocketProto::Udp,
+                u32::MAX,
+            ),
         ];
 
         let mut recv_buf = vec![0u8; 64 * 1024];
@@ -232,10 +252,10 @@ mod linux {
 
                     if msg_type == SOCK_DIAG_BY_FAMILY && msg_len >= 16 + 72 {
                         let p = &data[offset + 16..offset + msg_len];
-                        if let Some(ep) = parse_inet_diag_msg(p, s_proto) {
-                            if port_filter.is_none_or(|tp| ep.local_port == tp) {
-                                results.push(ep);
-                            }
+                        if let Some(ep) = parse_inet_diag_msg(p, s_proto)
+                            && port_filter.is_none_or(|tp| ep.local_port == tp)
+                        {
+                            results.push(ep);
                         }
                     }
 
@@ -289,7 +309,10 @@ mod linux {
             let mut dst = [0u8; 16];
             src.copy_from_slice(&p[8..24]);
             dst.copy_from_slice(&p[24..40]);
-            (IpAddr::V6(Ipv6Addr::from(src)), IpAddr::V6(Ipv6Addr::from(dst)))
+            (
+                IpAddr::V6(Ipv6Addr::from(src)),
+                IpAddr::V6(Ipv6Addr::from(dst)),
+            )
         } else {
             return None;
         };
@@ -326,7 +349,6 @@ pub fn query_active_sockets() -> std::io::Result<Vec<KernelSocket>> {
     Ok(Vec::new())
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnixSocketEntry {
     pub inode: u32,
@@ -348,8 +370,12 @@ pub fn parse_proc_net_unix(bytes: &[u8]) -> Vec<UnixSocketEntry> {
         let Some(_) = parts.next() else { continue };
         let Some(_) = parts.next() else { continue };
         let Some(_) = parts.next() else { continue };
-        let Some(inode_str) = parts.next() else { continue };
-        let Ok(inode) = inode_str.parse::<u32>() else { continue };
+        let Some(inode_str) = parts.next() else {
+            continue;
+        };
+        let Ok(inode) = inode_str.parse::<u32>() else {
+            continue;
+        };
         if inode == 0 {
             continue;
         }

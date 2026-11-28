@@ -24,7 +24,11 @@ pub fn render_markdown(
     full: bool,
     mut out: impl Write,
 ) -> std::io::Result<()> {
-    writeln!(out, "# ☀️ SUN X-Ray Diagnostic Report: `{}`\n", report.query)?;
+    writeln!(
+        out,
+        "# ☀️ SUN X-Ray Diagnostic Report: `{}`\n",
+        report.query
+    )?;
 
     if !report.sockets.is_empty() {
         writeln!(out, "## Listening Sockets")?;
@@ -67,6 +71,15 @@ pub fn render_markdown(
                 writeln!(out, "- **Matched Handle**: `{mfd}`")?;
             }
         }
+        if let Some(init) = &p.init_service {
+            writeln!(out, "- **Service**: `{}` (`{}`)", init.unit, init.manager)?;
+            if let Some(uf) = &init.unit_file {
+                writeln!(out, "- **Unit File**: `{uf}`")?;
+            }
+            if let Some(rp) = &init.restart_policy {
+                writeln!(out, "- **Restart Policy**: `{rp}`")?;
+            }
+        }
         if !p.lineage.is_empty() {
             let chain: Vec<String> = p
                 .lineage
@@ -90,29 +103,36 @@ pub fn render_markdown(
                 v.state
             )?;
         }
-        if let Some(net) = &p.network {
-            if !net.outbound_peers.is_empty() {
-                writeln!(out, "- **Outbound Neighbors**:")?;
-                for peer in &net.outbound_peers {
-                    let target_desc = match &peer.local_peer {
-                        Some(lp) => lp
-                            .container_name
-                            .as_ref()
-                            .map(|cn| format!("Docker `{cn}`"))
-                            .unwrap_or_else(|| format!("`{}` (PID {})", lp.comm, lp.pid)),
-                        None => "remote".into(),
-                    };
-                    writeln!(
-                        out,
-                        "  - `{}:{}` ×{} ({}) ➔ {}",
-                        peer.remote_addr,
-                        peer.remote_port,
-                        peer.active_count,
-                        peer.state_summary,
-                        target_desc
-                    )?;
-                }
+        if let Some(net) = &p.network
+            && !net.outbound_peers.is_empty()
+        {
+            writeln!(out, "- **Outbound Neighbors**:")?;
+            for peer in &net.outbound_peers {
+                let target_desc = match &peer.local_peer {
+                    Some(lp) => lp
+                        .container_name
+                        .as_ref()
+                        .map(|cn| format!("Docker `{cn}`"))
+                        .unwrap_or_else(|| format!("`{}` (PID {})", lp.comm, lp.pid)),
+                    None => "remote".into(),
+                };
+                writeln!(
+                    out,
+                    "  - `{}:{}` ×{} ({}) ➔ {}",
+                    peer.remote_addr,
+                    peer.remote_port,
+                    peer.active_count,
+                    peer.state_summary,
+                    target_desc
+                )?;
             }
+        }
+        if !p.recent_logs.is_empty() {
+            writeln!(out, "- **Recent Logs**:\n```text")?;
+            for line in &p.recent_logs {
+                writeln!(out, "{line}")?;
+            }
+            writeln!(out, "```")?;
         }
         writeln!(out)?;
     }
@@ -131,15 +151,31 @@ pub fn render_markdown(
             let ps: Vec<String> = c
                 .ports
                 .iter()
-                .map(|pm| format!("{}:{}->{}/{}", pm.host_ip, pm.host_port, pm.container_port, pm.proto))
+                .map(|pm| {
+                    format!(
+                        "{}:{}->{}/{}",
+                        pm.host_ip, pm.host_port, pm.container_port, pm.proto
+                    )
+                })
                 .collect();
             writeln!(out, "- **Ports**: {}", ps.join(", "))?;
         }
         if !c.internal_processes.is_empty() {
             writeln!(out, "- **Internal Processes**:")?;
             for ip in c.internal_processes.iter().take(if full { 32 } else { 6 }) {
-                writeln!(out, "  - PID {} `[{}]`: `{}`", ip.host_pid, ip.comm, ip.cmdline)?;
+                writeln!(
+                    out,
+                    "  - PID {} `[{}]`: `{}`",
+                    ip.host_pid, ip.comm, ip.cmdline
+                )?;
             }
+        }
+        if !c.recent_logs.is_empty() {
+            writeln!(out, "- **Recent Logs**:\n```text")?;
+            for line in &c.recent_logs {
+                writeln!(out, "{line}")?;
+            }
+            writeln!(out, "```")?;
         }
         writeln!(out)?;
     }
@@ -154,7 +190,9 @@ pub fn render_terminal(
 ) -> std::io::Result<()> {
     let use_color = opts.use_color;
     let (bold, cyan, green, yellow, red, dim, reset) = if use_color {
-        ("\x1b[1m", "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[2m", "\x1b[0m")
+        (
+            "\x1b[1m", "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[2m", "\x1b[0m",
+        )
     } else {
         ("", "", "", "", "", "", "")
     };
@@ -179,7 +217,11 @@ pub fn render_terminal(
         && report.containers.is_empty()
         && !has_ambiguous
     {
-        writeln!(out, "未发现与 {} 匹配的活动端口、进程或容器。", report.query)?;
+        writeln!(
+            out,
+            "未发现与 {} 匹配的活动端口、进程或容器。",
+            report.query
+        )?;
     }
 
     for sock in &report.sockets {
@@ -204,7 +246,11 @@ pub fn render_terminal(
         writeln!(out)?;
         let badge = match &proc_info.origin {
             OriginKind::ContainerScope { runtime, hint } => {
-                format!("{cyan}[{}]{reset} container_hint={}", runtime.to_uppercase(), hint)
+                format!(
+                    "{cyan}[{}]{reset} container_hint={}",
+                    runtime.to_uppercase(),
+                    hint
+                )
             }
             OriginKind::SystemdService { unit } => {
                 format!("{green}[SYSTEMD]{reset} unit={}", unit)
@@ -233,7 +279,11 @@ pub fn render_terminal(
 
         if !proc_info.matched_fds.is_empty() {
             for (i, mfd) in proc_info.matched_fds.iter().enumerate() {
-                let prefix = if i == 0 { "📂 Matched: " } else { "           " };
+                let prefix = if i == 0 {
+                    "📂 Matched: "
+                } else {
+                    "           "
+                };
                 writeln!(out, "{prefix}{cyan}{mfd}{reset}")?;
             }
         }
@@ -261,6 +311,30 @@ pub fn render_terminal(
             writeln!(out, "🔗 Lineage: {}", chain.join(" ➔ "))?;
         }
 
+        if let Some(init) = &proc_info.init_service {
+            let state_tag = init
+                .active_state
+                .as_deref()
+                .map(|st| format!(" ({st})"))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "🧩 Service: {green}{}{}{reset}  {dim}[{}]{reset}",
+                init.unit, state_tag, init.manager
+            )?;
+            if let Some(desc) = &init.description {
+                writeln!(out, "   Desc   : {desc}")?;
+            }
+            if let Some(uf) = &init.unit_file {
+                let restart_note = init
+                    .restart_policy
+                    .as_deref()
+                    .map(|r| format!("  │  Restart: {r}"))
+                    .unwrap_or_default();
+                writeln!(out, "   Unit   : {uf}{restart_note}")?;
+            }
+        }
+
         if let Some(vitals) = &proc_info.vitals {
             render_vitals_line(vitals, use_color, &mut out)?;
         }
@@ -270,13 +344,23 @@ pub fn render_terminal(
             render_network_section(net, force_show_listen, "", use_color, &mut out)?;
         }
 
-        if let Some(cid) = &proc_info.container_id {
-            if let Some(c) = report.containers.iter().find(|x| &x.full_id == cid) {
-                if rendered_containers.insert(c.full_id.clone()) {
-                    writeln!(out)?;
-                    render_container_card(c, None, opts.full, use_color, &mut out)?;
-                }
+        if !proc_info.recent_logs.is_empty() {
+            writeln!(
+                out,
+                "📜 {bold}Recent Logs (Last {}):{reset}",
+                proc_info.recent_logs.len()
+            )?;
+            for line in &proc_info.recent_logs {
+                writeln!(out, "   {dim}│{reset} {line}")?;
             }
+        }
+
+        if let Some(cid) = &proc_info.container_id
+            && let Some(c) = report.containers.iter().find(|x| &x.full_id == cid)
+            && rendered_containers.insert(c.full_id.clone())
+        {
+            writeln!(out)?;
+            render_container_card(c, None, opts.full, use_color, &mut out)?;
         }
     }
 
@@ -326,7 +410,11 @@ pub fn render_terminal(
                     let sum = truncate_chars(&c.summary, 90)
                         .map(|(head, _)| format!("{head}…"))
                         .unwrap_or_else(|| c.summary.clone());
-                    writeln!(out, "   • {bold}{:<28}{reset}  {dim}{}{reset}", c.label, sum)?;
+                    writeln!(
+                        out,
+                        "   • {bold}{:<28}{reset}  {dim}{}{reset}",
+                        c.label, sum
+                    )?;
                 }
                 if let Some(first_pid) = candidates.iter().find_map(|c| c.pid) {
                     writeln!(out, "   {dim}示例: `sun pid:{first_pid}`{reset}")?;
@@ -504,7 +592,10 @@ fn render_network_section(
     }
 
     if !net.outbound_peers.is_empty() {
-        writeln!(out, "{indent}🔀 {bold}Outbound Neighbors (出站连接拓扑):{reset}")?;
+        writeln!(
+            out,
+            "{indent}🔀 {bold}Outbound Neighbors (出站连接拓扑):{reset}"
+        )?;
         for peer in &net.outbound_peers {
             let proto = match peer.proto {
                 SocketProto::Tcp => "TCP",
@@ -603,7 +694,12 @@ fn render_container_card(
         let port_list: Vec<String> = c
             .ports
             .iter()
-            .map(|p| format!("{}:{}->{}/{}", p.host_ip, p.host_port, p.container_port, p.proto))
+            .map(|p| {
+                format!(
+                    "{}:{}->{}/{}",
+                    p.host_ip, p.host_port, p.container_port, p.proto
+                )
+            })
             .collect();
         writeln!(out, "   Ports  : {}", port_list.join(", "))?;
     }
@@ -611,7 +707,11 @@ fn render_container_card(
     if !c.mounts.is_empty() {
         for (i, m) in c.mounts.iter().enumerate() {
             let mode = if m.rw { "rw" } else { "ro" };
-            let prefix = if i == 0 { "   Mounts : " } else { "            " };
+            let prefix = if i == 0 {
+                "   Mounts : "
+            } else {
+                "            "
+            };
             writeln!(
                 out,
                 "{}{} ➔ {} ({}, {})",
@@ -636,7 +736,11 @@ fn render_container_card(
         for (comm, cmdline, pids) in groups {
             let cmd_view = format_cmdline_with_limit(cmdline, full, 160);
             if pids.len() == 1 {
-                writeln!(out, "      • PID {bold}{}{reset} [{}]: {}", pids[0], comm, cmd_view)?;
+                writeln!(
+                    out,
+                    "      • PID {bold}{}{reset} [{}]: {}",
+                    pids[0], comm, cmd_view
+                )?;
             } else {
                 let pid_span = format_pid_span(&pids);
                 writeln!(
@@ -657,8 +761,23 @@ fn render_container_card(
         render_network_section(net, true, "   ", use_color, &mut out)?;
     }
 
+    if !c.recent_logs.is_empty() {
+        writeln!(
+            out,
+            "   📜 {bold}Recent Logs (Last {}):{reset}",
+            c.recent_logs.len()
+        )?;
+        for line in &c.recent_logs {
+            writeln!(out, "      {dim}│{reset} {line}")?;
+        }
+    }
+
     if let Some(proxies) = proxy_pids {
-        writeln!(out, "   {dim}Host Proxy: {} (已自动穿透){reset}", proxies.join(", "))?;
+        writeln!(
+            out,
+            "   {dim}Host Proxy: {} (已自动穿透){reset}",
+            proxies.join(", ")
+        )?;
     } else {
         writeln!(out, "   {dim}Mode: 容器直连 / 端口匹配穿透{reset}")?;
     }
@@ -668,7 +787,10 @@ fn render_container_card(
 
 fn format_pid_span(pids: &[u32]) -> String {
     if pids.len() <= 4 {
-        pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+        pids.iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     } else {
         format!("{}..{}", pids[0], pids[pids.len() - 1])
     }
@@ -684,7 +806,6 @@ fn format_cmdline_with_limit(cmdline: &str, full: bool, max_chars: usize) -> Str
     }
 }
 
-/// UTF-8 字符边界安全截断，永不因中文字符半截切分 panic
 fn truncate_chars(s: &str, max_chars: usize) -> Option<(&str, usize)> {
     let total = s.chars().count();
     if total <= max_chars {

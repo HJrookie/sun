@@ -100,9 +100,7 @@ pub fn classify_cgroup(lines: &[String]) -> OriginKind {
             };
         }
         if let Some(seg) = path.split('/').find(|s| {
-            s.starts_with("docker-")
-                || s.starts_with("libpod-")
-                || s.starts_with("cri-containerd-")
+            s.starts_with("docker-") || s.starts_with("libpod-") || s.starts_with("cri-containerd-")
         }) {
             let runtime = if seg.starts_with("docker-") {
                 "docker"
@@ -125,7 +123,13 @@ pub fn classify_cgroup(lines: &[String]) -> OriginKind {
             };
         }
         if path.contains("/docker/") {
-            let id_short: String = path.rsplit('/').next().unwrap_or("").chars().take(12).collect();
+            let id_short: String = path
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(12)
+                .collect();
             return OriginKind::ContainerScope {
                 runtime: "docker".into(),
                 hint: id_short,
@@ -286,11 +290,11 @@ mod linux {
                             }
                             match readlinkat_raw(&fd_dir, fd_entry.file_name(), &mut link_buf[..]) {
                                 Ok((link_bytes, _)) => {
-                                    if let Some(ino) = parse_socket_inode(link_bytes) {
-                                        if target_inodes.contains(&ino) {
-                                            matched_ref.lock().unwrap().insert(*pid);
-                                            break;
-                                        }
+                                    if let Some(ino) = parse_socket_inode(link_bytes)
+                                        && target_inodes.contains(&ino)
+                                    {
+                                        matched_ref.lock().unwrap().insert(*pid);
+                                        break;
                                     }
                                 }
                                 Err(Errno::ACCESS | Errno::PERM) => {
@@ -395,6 +399,8 @@ mod linux {
             matched_fds: Vec::new(),
             vitals,
             network: None,
+            init_service: None,
+            recent_logs: Vec::new(),
         })
     }
 
@@ -437,10 +443,11 @@ mod linux {
             if ft != FileType::Symlink && ft != FileType::Unknown {
                 continue;
             }
-            if let Ok((link_bytes, _)) = readlinkat_raw(&fd_dir, entry.file_name(), &mut link_buf[..]) {
-                if let Some(ino) = parse_socket_inode(link_bytes) {
-                    inodes.insert(ino);
-                }
+            if let Ok((link_bytes, _)) =
+                readlinkat_raw(&fd_dir, entry.file_name(), &mut link_buf[..])
+                && let Some(ino) = parse_socket_inode(link_bytes)
+            {
+                inodes.insert(ino);
             }
         }
         inodes
@@ -530,11 +537,11 @@ mod linux {
             ) else {
                 continue;
             };
-            if read_at_into(&pid_fd, c"status", &mut buf).is_some() {
-                if let Some(rss) = parse_status_vitals(&buf).rss_bytes {
-                    total = total.saturating_add(rss);
-                    any = true;
-                }
+            if read_at_into(&pid_fd, c"status", &mut buf).is_some()
+                && let Some(rss) = parse_status_vitals(&buf).rss_bytes
+            {
+                total = total.saturating_add(rss);
+                any = true;
             }
         }
         any.then_some(total)
@@ -642,11 +649,7 @@ mod linux {
         Vec::new()
     }
 
-    fn find_descendants_in_proc(
-        proc_fd: &OwnedFd,
-        init_pid: u32,
-        container_id: &str,
-    ) -> Vec<u32> {
+    fn find_descendants_in_proc(proc_fd: &OwnedFd, init_pid: u32, container_id: &str) -> Vec<u32> {
         let mut dir_buf = [MaybeUninit::<u8>::uninit(); 8192];
         let mut iter = RawDir::new(proc_fd, &mut dir_buf[..]);
         let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -670,15 +673,16 @@ mod linux {
             ) else {
                 continue;
             };
-            if read_at_into(&pid_fd, c"stat", &mut buf).is_some() {
-                if let Some(st) = parse_proc_stat(&buf) {
-                    children_map.entry(st.ppid).or_default().push(pid);
-                }
+            if read_at_into(&pid_fd, c"stat", &mut buf).is_some()
+                && let Some(st) = parse_proc_stat(&buf)
+            {
+                children_map.entry(st.ppid).or_default().push(pid);
             }
-            if !id_prefix.is_empty() && read_at_into(&pid_fd, c"cgroup", &mut buf).is_some() {
-                if String::from_utf8_lossy(&buf).contains(&id_prefix) {
-                    cgroup_matched.push(pid);
-                }
+            if !id_prefix.is_empty()
+                && read_at_into(&pid_fd, c"cgroup", &mut buf).is_some()
+                && String::from_utf8_lossy(&buf).contains(&id_prefix)
+            {
+                cgroup_matched.push(pid);
             }
         }
 
@@ -757,9 +761,19 @@ mod linux {
         chain
     }
 
-    pub(crate) fn read_at_into(dir_fd: &OwnedFd, name: &std::ffi::CStr, out: &mut Vec<u8>) -> Option<()> {
+    pub(crate) fn read_at_into(
+        dir_fd: &OwnedFd,
+        name: &std::ffi::CStr,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
         out.clear();
-        let fd = openat(dir_fd, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).ok()?;
+        let fd = openat(
+            dir_fd,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
         let mut tmp = [0u8; 4096];
         loop {
             match rustix::io::read(&fd, &mut tmp) {

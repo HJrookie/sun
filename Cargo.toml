@@ -4,6 +4,7 @@ members = [
     "crates/sun-model",
     "crates/sun-core",
     "crates/sun-provider-docker",
+    "crates/sun-provider-systemd",
     "crates/sun-render",
     "crates/sun-cli",
 ]

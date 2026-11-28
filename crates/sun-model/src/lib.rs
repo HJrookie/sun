@@ -6,7 +6,6 @@ use std::net::IpAddr;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum TargetQuery {
-    /// 纯数字（1..=65535）：优先按端口探测；若无监听，自动降级转查同名 PID
     AutoNumeric(u32),
     Port(u16),
     Pid(u32),
@@ -86,6 +85,17 @@ pub struct NetworkContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InitServiceDetail {
+    pub manager: String,
+    pub unit: String,
+    pub description: Option<String>,
+    pub unit_file: Option<String>,
+    pub exec_start: Option<String>,
+    pub restart_policy: Option<String>,
+    pub active_state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PortMapping {
     pub host_ip: String,
     pub host_port: u16,
@@ -131,6 +141,8 @@ pub struct ContainerDetail {
     pub internal_processes: Vec<ContainerProcessSummary>,
     pub aggregate_rss_bytes: Option<u64>,
     pub network: Option<NetworkContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -153,6 +165,10 @@ pub struct ProcessDetail {
     pub matched_fds: Vec<String>,
     pub vitals: Option<ProcessVitals>,
     pub network: Option<NetworkContext>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_service: Option<InitServiceDetail>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -166,11 +182,22 @@ pub struct DisambiguationCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DiagnosticHint {
-    PermissionDeniedProcesses { skipped_count: usize },
-    SocketSubsystemFallback { reason: String },
-    ProviderWarning { provider: String, message: String },
-    EnrichmentTimeout { budget_ms: u64 },
-    SameNumberPidExists { pid: u32 },
+    PermissionDeniedProcesses {
+        skipped_count: usize,
+    },
+    SocketSubsystemFallback {
+        reason: String,
+    },
+    ProviderWarning {
+        provider: String,
+        message: String,
+    },
+    EnrichmentTimeout {
+        budget_ms: u64,
+    },
+    SameNumberPidExists {
+        pid: u32,
+    },
     AmbiguousMatches {
         total: usize,
         candidates: Vec<DisambiguationCandidate>,

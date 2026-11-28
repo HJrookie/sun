@@ -6,8 +6,8 @@ pub mod unix_http;
 
 use api::{
     ContainerInspect, ContainerSummary, ContainerTop, build_container_detail,
-    match_all_containers_by_sockets, match_containers_by_name, match_container_by_port, parse_container_top,
-    parse_docker_proxy_cmdline,
+    decode_docker_log_stream, match_all_containers_by_sockets, match_container_by_port,
+    match_containers_by_name, parse_container_top, parse_docker_proxy_cmdline,
 };
 use discovery::{SocketCandidate, discover_runtime_sockets};
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use sun_core::procfs::extract_container_id_from_cgroup;
 use sun_core::traits::{ProbeInput, ProviderError, RuntimeProvider};
 use sun_model::{ContainerDetail, OriginKind, SocketEndpoint};
-use unix_http::{HttpError, unix_get_json};
+use unix_http::{HttpError, unix_get_bytes, unix_get_json};
 
 pub struct DockerProvider {
     candidates: Vec<SocketCandidate>,
@@ -40,10 +40,10 @@ impl RuntimeProvider for DockerProvider {
 
     fn might_handle(&self, input: &ProbeInput) -> bool {
         let proc = &input.process;
-        if let OriginKind::ContainerScope { runtime, .. } = &proc.origin {
-            if runtime == "docker" || runtime == "podman" || runtime == "containerd" {
-                return true;
-            }
+        if let OriginKind::ContainerScope { runtime, .. } = &proc.origin
+            && (runtime == "docker" || runtime == "podman" || runtime == "containerd")
+        {
+            return true;
         }
         matches!(
             proc.comm.as_str(),
@@ -103,7 +103,8 @@ impl RuntimeProvider for DockerProvider {
                 continue;
             };
 
-            let detail = fetch_full_container(&cand.path, cand.runtime_label, matched_id, deadline)?;
+            let detail =
+                fetch_full_container(&cand.path, cand.runtime_label, matched_id, deadline)?;
             return Ok(Some(detail));
         }
 
@@ -219,6 +220,34 @@ impl RuntimeProvider for DockerProvider {
         }
         Ok(Vec::new())
     }
+
+    fn fetch_logs(
+        &self,
+        container_id: &str,
+        tail: usize,
+        budget: Duration,
+    ) -> Result<Vec<String>, ProviderError> {
+        let deadline = Instant::now() + budget;
+        let url = format!("/containers/{container_id}/logs?stdout=1&stderr=1&tail={tail}");
+        for cand in &self.candidates {
+            if !cand.path.exists() {
+                continue;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(ProviderError::Timeout);
+            };
+            match unix_get_bytes(&cand.path, &url, "*/*", rem) {
+                Ok(bytes) => return Ok(decode_docker_log_stream(&bytes)),
+                Err(HttpError::NotFound) => continue,
+                Err(HttpError::PermissionDenied(m)) => {
+                    return Err(ProviderError::PermissionDenied(m));
+                }
+                Err(HttpError::Timeout) => return Err(ProviderError::Timeout),
+                Err(_) => continue,
+            }
+        }
+        Ok(Vec::new())
+    }
 }
 
 fn fetch_full_container(
@@ -243,14 +272,15 @@ fn fetch_full_container(
     let mut detail = build_container_detail(runtime_label, inspect);
 
     // 若因沙箱隔离或无 root 权限导致宿主机 /proc 未能查出内部进程，且仍有时间余量，回退调 /top API
-    if detail.internal_processes.is_empty() && detail.status == "running" {
-        if let Some(rem2) = deadline.checked_duration_since(Instant::now()) {
-            let top_url = format!("/containers/{}/top", detail.full_id);
-            if let Ok(top_bytes) = unix_get_json(sock_path, &top_url, rem2) {
-                if let Ok(top) = serde_json::from_slice::<ContainerTop>(&top_bytes) {
-                    detail.internal_processes = parse_container_top(top);
-                }
-            }
+    if detail.internal_processes.is_empty()
+        && detail.status == "running"
+        && let Some(rem2) = deadline.checked_duration_since(Instant::now())
+    {
+        let top_url = format!("/containers/{}/top", detail.full_id);
+        if let Ok(top_bytes) = unix_get_json(sock_path, &top_url, rem2)
+            && let Ok(top) = serde_json::from_slice::<ContainerTop>(&top_bytes)
+        {
+            detail.internal_processes = parse_container_top(top);
         }
     }
 

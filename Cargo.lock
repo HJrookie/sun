@@ -167,13 +167,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "sun-cli"
+name = "sun"
 version = "0.1.0"
 dependencies = [
  "clap",
  "sun-core",
  "sun-model",
  "sun-provider-docker",
+ "sun-provider-systemd",
  "sun-render",
 ]
 
@@ -199,6 +200,14 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sun-core",
+ "sun-model",
+]
+
+[[package]]
+name = "sun-provider-systemd"
+version = "0.1.0"
+dependencies = [
  "sun-core",
  "sun-model",
 ]
