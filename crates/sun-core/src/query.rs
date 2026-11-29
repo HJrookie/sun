@@ -9,6 +9,18 @@ pub fn parse_target_arg(raw: &str) -> Result<TargetQuery, String> {
         return Err("目标参数不能为空".to_string());
     }
 
+    if trimmed == "snapshot" {
+        return Ok(TargetQuery::Snapshot);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("name:") {
+        let kw = rest.trim();
+        if kw.is_empty() {
+            return Err("name: 后不能为空".to_string());
+        }
+        return Ok(TargetQuery::Name(kw.to_string()));
+    }
+
     if let Some(rest) = trimmed.strip_prefix("pid:") {
         let pid: u32 = rest
             .trim()

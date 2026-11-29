@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::io::Write;
 use sun_model::{
-    ContainerDetail, DiagnosticHint, EcosystemReport, NetworkContext, OriginKind, ProcessDetail,
-    ProcessVitals, SocketProto,
+    ContainerDetail, DiagnosticHint, EcosystemReport, HostSnapshot, NetworkContext, OriginKind,
+    ProcessDetail, ProcessVitals, SocketProto,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -12,6 +12,209 @@ pub struct RenderOptions {
     pub show_timings: bool,
     pub full: bool,
     pub use_color: bool,
+}
+
+pub fn render_snapshot_json(snap: &HostSnapshot, mut out: impl Write) -> std::io::Result<()> {
+    serde_json::to_writer_pretty(&mut out, snap)?;
+    writeln!(out)
+}
+
+pub fn render_snapshot_markdown(snap: &HostSnapshot, mut out: impl Write) -> std::io::Result<()> {
+    let sys = &snap.system;
+    writeln!(
+        out,
+        "# ☀️ SUN Host Snapshot: `{}`\n",
+        sys.hostname.as_deref().unwrap_or("linux-host")
+    )?;
+    if let Some(os) = &sys.os_pretty {
+        writeln!(out, "- **OS**: `{os}` (`{}`)", sys.arch)?;
+    }
+    if let Some(kr) = &sys.kernel_release {
+        writeln!(out, "- **Kernel**: `{kr}`")?;
+    }
+    if let Some(mem) = &sys.memory {
+        writeln!(
+            out,
+            "- **Memory**: `{}` / `{}` (Swap `{}` / `{}`)",
+            format_bytes(mem.used_bytes),
+            format_bytes(mem.total_bytes),
+            format_bytes(mem.swap_used_bytes),
+            format_bytes(mem.swap_total_bytes)
+        )?;
+    }
+    writeln!(
+        out,
+        "- **Services**: {} listening │ **Containers**: {}\n",
+        snap.services.len(),
+        snap.containers.len()
+    )?;
+    if !snap.services.is_empty() {
+        writeln!(out, "| Ports | Service / Container | Origin | RSS | FD% |")?;
+        writeln!(out, "| :--- | :--- | :--- | :--- | :--- |")?;
+        for sv in &snap.services {
+            let pstr: Vec<String> = sv
+                .ports
+                .iter()
+                .map(|p| format!("{}:{}", p.local_addr, p.local_port))
+                .collect();
+            let rss = sv.rss_bytes.map(format_bytes).unwrap_or("-".into());
+            let fd = sv
+                .fd_percent_tenths
+                .map(|t| format!("{:.1}%", t as f64 / 10.0))
+                .unwrap_or("-".into());
+            let orig = match &sv.origin {
+                OriginKind::ContainerScope { runtime, .. } => runtime.clone(),
+                OriginKind::SystemdService { unit } => unit.clone(),
+                OriginKind::UserSession => "user".into(),
+                OriginKind::HostInitOrManual => "host".into(),
+            };
+            writeln!(
+                out,
+                "| `{}` | `{}` | `{}` | `{}` | `{}` |",
+                pstr.join(", "),
+                sv.comm,
+                orig,
+                rss,
+                fd
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 终端严守不刷屏准则：只呈现 10 余行全机健康摘要，引导用户用 `--json` 进网页大盘查看 50+ 服务明细
+pub fn render_snapshot_terminal_summary(
+    snap: &HostSnapshot,
+    opts: RenderOptions,
+    mut out: impl Write,
+) -> std::io::Result<()> {
+    let (bold, cyan, yellow, red, dim, reset) = if opts.use_color {
+        ("[1m", "[36m", "[33m", "[31m", "[2m", "[0m")
+    } else {
+        ("", "", "", "", "", "")
+    };
+
+    let sys = &snap.system;
+    let host_label = sys.hostname.as_deref().unwrap_or("linux-host");
+    writeln!(
+        out,
+        "{bold}☀️  SUN HOST SNAPSHOT{reset}  │  Host: {cyan}{host_label}{reset}"
+    )?;
+    writeln!(
+        out,
+        "{dim}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{reset}"
+    )?;
+
+    if let Some(os) = &sys.os_pretty {
+        let kr = sys.kernel_release.as_deref().unwrap_or("-");
+        writeln!(out, "🖥️  System : {os}  │  Kernel {kr} ({})", sys.arch)?;
+    }
+    if let Some(mem) = &sys.memory {
+        let pct = if mem.total_bytes > 0 {
+            (mem.used_bytes as f64 / mem.total_bytes as f64) * 100.0
+        } else {
+            0.0
+        };
+        let steal_note = sys
+            .cpu_steal_tenths
+            .map(|st| format!("  │  CPU Steal: {:.1}%", st as f64 / 10.0))
+            .unwrap_or_default();
+        let cores_note = sys
+            .cpu_cores
+            .map(|c| format!(" ({c} vCPU)"))
+            .unwrap_or_default();
+        writeln!(
+            out,
+            "📊 Health : RAM {} / {} ({:.1}%){cores_note}{steal_note}",
+            format_bytes(mem.used_bytes),
+            format_bytes(mem.total_bytes),
+            pct
+        )?;
+    }
+    if let Some(load) = &sys.load_avg {
+        let up = sys.uptime_secs.map(format_uptime).unwrap_or("-".into());
+        writeln!(
+            out,
+            "⏱  Uptime : {up}  │  Load Avg: {} {} {}",
+            load[0], load[1], load[2]
+        )?;
+    }
+
+    let total_ports: usize = snap.services.iter().map(|s| s.ports.len()).sum();
+    writeln!(
+        out,
+        "🔎 Scope  : {bold}{}{reset} 项监听服务 ({total_ports} 个端口)  │  {bold}{}{reset} 个运行中容器",
+        snap.services.len(),
+        snap.containers.len()
+    )?;
+
+    for hint in &snap.hints {
+        match hint {
+            DiagnosticHint::PublicDatabaseExposure {
+                proto,
+                port,
+                service_hint,
+            } => {
+                let ps = match proto {
+                    SocketProto::Tcp => "TCP",
+                    SocketProto::Udp => "UDP",
+                };
+                writeln!(
+                    out,
+                    "{red}🛡️  安全暴露面告警: [{service_hint}] 正在公网 ({ps} 0.0.0.0:{port}) 监听!{reset}"
+                )?;
+            }
+            DiagnosticHint::HighFdPressure {
+                pid,
+                comm,
+                fd_open,
+                fd_limit,
+                percent,
+            } => {
+                writeln!(
+                    out,
+                    "{red}🚨 FD 水位告警: PID {pid} [{comm}] {fd_open}/{fd_limit} ({percent}%){reset}"
+                )?;
+            }
+            DiagnosticHint::HostCpuSteal { steal_tenths } => {
+                writeln!(
+                    out,
+                    "{yellow}⚡ VPS 宿主机提示: CPU Steal 达 {:.1}%，存在硬件资源超售抢占!{reset}",
+                    *steal_tenths as f64 / 10.0
+                )?;
+            }
+            _ => {}
+        }
+    }
+
+    writeln!(
+        out,
+        "
+{cyan}💡 为防终端刷屏，交互式表格筛选与拓扑视图请运行:{reset}"
+    )?;
+    writeln!(
+        out,
+        "   {bold}sun snapshot --json{reset}  {dim}(粘贴至 https://vps-craft.com/sun){reset}"
+    )?;
+
+    if opts.show_timings {
+        let t = &snap.timings;
+        writeln!(
+            out,
+            "
+{dim}⏱  Timings: Netlink {:.2}ms │ ProcScan {:.2}ms │ ProcEnrich {:.2}ms │ Providers {:.2}ms │ Topology {:.2}ms │ Total {:.2}ms{reset}",
+            t.sock_diag_us as f64 / 1000.0,
+            t.proc_scan_us as f64 / 1000.0,
+            t.enrich_us as f64 / 1000.0,
+            t.provider_us as f64 / 1000.0,
+            t.topology_us as f64 / 1000.0,
+            t.total_us as f64 / 1000.0,
+        )?;
+    }
+    writeln!(
+        out,
+        "{dim}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━{reset}"
+    )
 }
 
 pub fn render_json(report: &EcosystemReport, mut out: impl Write) -> std::io::Result<()> {

@@ -11,6 +11,7 @@ pub enum TargetQuery {
     Pid(u32),
     Path(String),
     Name(String),
+    Snapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -260,5 +261,62 @@ pub struct EcosystemReport {
     pub hints: Vec<DiagnosticHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_steal_tenths: Option<u16>,
+    pub timings: PhaseTimings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostMemoryInfo {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostSystemInfo {
+    pub hostname: Option<String>,
+    pub os_pretty: Option<String>,
+    pub kernel_release: Option<String>,
+    pub arch: String,
+    pub uptime_secs: Option<u64>,
+    pub load_avg: Option<[String; 3]>,
+    pub cpu_cores: Option<u32>,
+    pub cpu_steal_tenths: Option<u16>,
+    pub memory: Option<HostMemoryInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SnapshotServiceEntry {
+    pub id: String,
+    pub pid: Option<u32>,
+    pub comm: String,
+    pub cmdline: String,
+    pub origin: OriginKind,
+    pub unit: Option<String>,
+    pub container_id: Option<String>,
+    pub container_name: Option<String>,
+    pub worker_count: usize,
+    pub ports: Vec<SocketEndpoint>,
+    pub inbound_active_count: usize,
+    pub outbound_peers: Vec<PeerEndpoint>,
+    pub rss_bytes: Option<u64>,
+    pub threads: Option<u32>,
+    pub uptime_secs: Option<u64>,
+    pub fd_open: Option<u32>,
+    pub fd_soft_limit: Option<u64>,
+    pub fd_percent_tenths: Option<u16>,
+    pub exe_deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostSnapshot {
+    pub schema_version: u32,
+    pub report_kind: String,
+    pub generated_at_epoch_s: u64,
+    pub system: HostSystemInfo,
+    pub services: Vec<SnapshotServiceEntry>,
+    pub containers: Vec<ContainerDetail>,
+    pub hints: Vec<DiagnosticHint>,
     pub timings: PhaseTimings,
 }

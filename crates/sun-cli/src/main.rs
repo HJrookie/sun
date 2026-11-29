@@ -7,6 +7,7 @@ use std::time::Duration;
 use sun_core::InspectOptions;
 use sun_core::query::parse_target_arg;
 use sun_core::traits::{InitProvider, RuntimeProvider};
+use sun_model::TargetQuery;
 use sun_provider_docker::DockerProvider;
 use sun_provider_systemd::LinuxInitProvider;
 use sun_render::RenderOptions;
@@ -65,6 +66,7 @@ fn print_quick_start() {
   sun nginx                 模糊匹配进程名、Systemd 服务或 Docker 容器
   sun /var/log/app.log      反查谁占用着文件（含已删除未释放句柄）
   sun /var/run/docker.sock  反查 Unix Domain Socket 监听进程
+  sun snapshot --json       导出全机服务生态快照（用于网页大盘）
 
 常用选项:
   -l, --logs                附带展示关联服务/容器的末尾 15 行日志
@@ -99,36 +101,59 @@ fn main() {
         vec![Arc::new(DockerProvider::auto_discover())];
     let init_providers: Vec<Arc<dyn InitProvider>> = vec![Arc::new(LinuxInitProvider::new())];
 
-    let report = sun_core::inspect_target_full(
-        query,
-        &runtime_providers,
-        &init_providers,
-        InspectOptions {
-            provider_budget: Duration::from_millis(120),
-            include_logs: cli.logs,
-            log_tail: 15,
-            include_env: cli.env,
-            reveal_secrets: cli.reveal,
-        },
-    );
-
     let stdout = std::io::stdout();
     let use_color = stdout.is_terminal() && std::env::var_os("NO_COLOR").is_none();
 
-    let res = if cli.json {
-        sun_render::render_json(&report, stdout.lock())
-    } else if cli.md {
-        sun_render::render_markdown(&report, cli.full, stdout.lock())
+    let res = if matches!(query, TargetQuery::Snapshot) {
+        let snap = sun_core::collect_host_snapshot(
+            &runtime_providers,
+            &init_providers,
+            Duration::from_millis(200),
+        );
+        if cli.json {
+            sun_render::render_snapshot_json(&snap, stdout.lock())
+        } else if cli.md {
+            sun_render::render_snapshot_markdown(&snap, stdout.lock())
+        } else {
+            sun_render::render_snapshot_terminal_summary(
+                &snap,
+                RenderOptions {
+                    show_timings: cli.timings,
+                    full: cli.full,
+                    use_color,
+                },
+                stdout.lock(),
+            )
+        }
     } else {
-        sun_render::render_terminal(
-            &report,
-            RenderOptions {
-                show_timings: cli.timings,
-                full: cli.full,
-                use_color,
+        let report = sun_core::inspect_target_full(
+            query,
+            &runtime_providers,
+            &init_providers,
+            InspectOptions {
+                provider_budget: Duration::from_millis(120),
+                include_logs: cli.logs,
+                log_tail: 15,
+                include_env: cli.env,
+                reveal_secrets: cli.reveal,
             },
-            stdout.lock(),
-        )
+        );
+
+        if cli.json {
+            sun_render::render_json(&report, stdout.lock())
+        } else if cli.md {
+            sun_render::render_markdown(&report, cli.full, stdout.lock())
+        } else {
+            sun_render::render_terminal(
+                &report,
+                RenderOptions {
+                    show_timings: cli.timings,
+                    full: cli.full,
+                    use_color,
+                },
+                stdout.lock(),
+            )
+        }
     };
 
     if let Err(e) = res {

@@ -53,7 +53,11 @@ pub trait RuntimeProvider: Send + Sync {
         budget: Duration,
     ) -> Result<Vec<ContainerDetail>, ProviderError>;
 
-    /// 仅在用户显式传入 `-l/--logs` 时对最终确认命中的容器拉取末尾日志，避免多余 I/O
+    /// 全机快照模式：并发拉取运行中容器详情（受时间预算约束）
+    fn inspect_all(&self, _budget: Duration) -> Result<Vec<ContainerDetail>, ProviderError> {
+        Ok(Vec::new())
+    }
+
     fn fetch_logs(
         &self,
         _container_id: &str,
@@ -70,7 +74,6 @@ pub trait InitProvider: Send + Sync {
 
     fn might_handle(&self, process: &ProcessDetail) -> bool;
 
-    /// 返回 `(InitServiceDetail, 最近日志行)`
     fn inspect(
         &self,
         process: &ProcessDetail,

@@ -248,6 +248,78 @@ impl RuntimeProvider for DockerProvider {
         }
         Ok(Vec::new())
     }
+
+    fn inspect_all(&self, budget: Duration) -> Result<Vec<ContainerDetail>, ProviderError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let deadline = Instant::now() + budget;
+        let mut last_perm_err: Option<ProviderError> = None;
+
+        for cand in &self.candidates {
+            if !cand.path.exists() {
+                continue;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(ProviderError::Timeout);
+            };
+            let containers_bytes = match unix_get_json(&cand.path, "/containers/json", rem) {
+                Ok(b) => b,
+                Err(HttpError::NotFound) => continue,
+                Err(HttpError::PermissionDenied(m)) => {
+                    last_perm_err = Some(ProviderError::PermissionDenied(m));
+                    continue;
+                }
+                Err(HttpError::Timeout) => return Err(ProviderError::Timeout),
+                Err(_) => continue,
+            };
+
+            let summaries: Vec<ContainerSummary> = serde_json::from_slice(&containers_bytes)
+                .map_err(|e| ProviderError::Protocol(e.to_string()))?;
+            if summaries.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            let ids: Vec<String> = summaries.into_iter().take(64).map(|c| c.id).collect();
+            let cursor = AtomicUsize::new(0);
+            let out = std::sync::Mutex::new(Vec::new());
+            let workers = ids.len().clamp(1, 4);
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let sock_path = &cand.path;
+                    let rlabel = cand.runtime_label;
+                    let ids_ref = &ids;
+                    let cursor_ref = &cursor;
+                    let out_ref = &out;
+                    scope.spawn(move || {
+                        loop {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            let i = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some(cid) = ids_ref.get(i) else {
+                                break;
+                            };
+                            if let Ok(detail) =
+                                fetch_full_container(sock_path, rlabel, cid, deadline)
+                            {
+                                out_ref.lock().unwrap().push(detail);
+                            }
+                        }
+                    });
+                }
+            });
+
+            let mut list = out.into_inner().unwrap();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok(list);
+        }
+
+        if let Some(err) = last_perm_err {
+            return Err(err);
+        }
+        Ok(Vec::new())
+    }
 }
 
 fn fetch_full_container(

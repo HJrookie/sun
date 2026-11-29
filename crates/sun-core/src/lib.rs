@@ -4,7 +4,9 @@ pub mod procfs;
 pub mod query;
 pub mod sanitize;
 pub mod security;
+pub mod snapshot;
 pub mod sock_diag;
+pub mod sysinfo;
 pub mod topology;
 pub mod traits;
 pub mod vitals;
@@ -160,6 +162,19 @@ pub fn inspect_target_full(
                 opts,
                 total_start,
             ),
+            TargetQuery::Snapshot => EcosystemReport {
+                schema_version: 1,
+                query: "snapshot".to_string(),
+                sockets: Vec::new(),
+                processes: Vec::new(),
+                containers: Vec::new(),
+                hints: Vec::new(),
+                host_steal_tenths: vitals::read_host_cpu_steal_tenths(),
+                timings: PhaseTimings {
+                    total_us: total_start.elapsed().as_micros() as u64,
+                    ..Default::default()
+                },
+            },
         }
     }
 }
@@ -172,6 +187,7 @@ fn format_query_label(q: &TargetQuery) -> String {
         TargetQuery::Pid(p) => format!("PID {p}"),
         TargetQuery::Path(path) => path.clone(),
         TargetQuery::Name(name) => name.clone(),
+        TargetQuery::Snapshot => "snapshot".to_string(),
     }
 }
 
@@ -926,3 +942,5 @@ fn run_socket_fallback_providers(
         pending -= 1;
     }
 }
+
+pub use snapshot::collect_host_snapshot;
