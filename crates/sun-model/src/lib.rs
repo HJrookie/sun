@@ -60,6 +60,13 @@ pub struct ProcessVitals {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnvVarEntry {
+    pub key: String,
+    pub value: String,
+    pub masked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LocalPeerService {
     pub pid: u32,
     pub comm: String,
@@ -169,6 +176,8 @@ pub struct ProcessDetail {
     pub init_service: Option<InitServiceDetail>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_vars: Vec<EnvVarEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,6 +224,19 @@ pub enum DiagnosticHint {
         state: char,
         description: String,
     },
+    HostCpuSteal {
+        /// 十分之一百分比（例如 142 代表 14.2%），保持整数 Eq/Hash 精确性
+        steal_tenths: u16,
+    },
+    PublicDatabaseExposure {
+        proto: SocketProto,
+        port: u16,
+        service_hint: String,
+    },
+    LoopbackOnlyBind {
+        proto: SocketProto,
+        port: u16,
+    },
     NonLinuxHost,
 }
 
@@ -236,5 +258,7 @@ pub struct EcosystemReport {
     pub processes: Vec<ProcessDetail>,
     pub containers: Vec<ContainerDetail>,
     pub hints: Vec<DiagnosticHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_steal_tenths: Option<u16>,
     pub timings: PhaseTimings,
 }

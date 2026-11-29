@@ -127,6 +127,12 @@ pub fn render_markdown(
                 )?;
             }
         }
+        if !p.env_vars.is_empty() {
+            writeln!(out, "- **Environment ({} vars)**:", p.env_vars.len())?;
+            for ev in &p.env_vars {
+                writeln!(out, "  - `{}` = `{}`", ev.key, ev.value)?;
+            }
+        }
         if !p.recent_logs.is_empty() {
             writeln!(out, "- **Recent Logs**:\n```text")?;
             for line in &p.recent_logs {
@@ -344,6 +350,19 @@ pub fn render_terminal(
             render_network_section(net, force_show_listen, "", use_color, &mut out)?;
         }
 
+        if !proc_info.env_vars.is_empty() {
+            let masked_cnt = proc_info.env_vars.iter().filter(|e| e.masked).count();
+            writeln!(
+                out,
+                "🔑 {bold}Environment ({} vars, {} masked):{reset}",
+                proc_info.env_vars.len(),
+                masked_cnt
+            )?;
+            for ev in &proc_info.env_vars {
+                let val_color = if ev.masked { yellow } else { dim };
+                writeln!(out, "   {} = {val_color}{}{reset}", ev.key, ev.value)?;
+            }
+        }
         if !proc_info.recent_logs.is_empty() {
             writeln!(
                 out,
@@ -419,6 +438,37 @@ pub fn render_terminal(
                 if let Some(first_pid) = candidates.iter().find_map(|c| c.pid) {
                     writeln!(out, "   {dim}示例: `sun pid:{first_pid}`{reset}")?;
                 }
+            }
+            DiagnosticHint::HostCpuSteal { steal_tenths } => {
+                writeln!(
+                    out,
+                    "\n{yellow}⚡ VPS 宿主机提示: 累计 CPU Steal 达 {:.1}%，存在明显的虚拟化硬件资源抢占/超售现象。{reset}",
+                    *steal_tenths as f64 / 10.0
+                )?;
+            }
+            DiagnosticHint::PublicDatabaseExposure {
+                proto,
+                port,
+                service_hint,
+            } => {
+                let p_str = match proto {
+                    SocketProto::Tcp => "TCP",
+                    SocketProto::Udp => "UDP",
+                };
+                writeln!(
+                    out,
+                    "\n{red}🛡️  安全暴露面告警: 敏感服务 [{service_hint}] 正在公网全网卡 ({p_str} 0.0.0.0:{port}) 监听！请确认防火墙规则或改绑 127.0.0.1。{reset}"
+                )?;
+            }
+            DiagnosticHint::LoopbackOnlyBind { proto, port } => {
+                let p_str = match proto {
+                    SocketProto::Tcp => "TCP",
+                    SocketProto::Udp => "UDP",
+                };
+                writeln!(
+                    out,
+                    "\n{cyan}💡 网络提示: 该服务仅监听在本地回环 ({p_str} 127.0.0.1:{port})，外部网络无法直接访问，需通过 Nginx/Caddy 反代或改绑 0.0.0.0。{reset}"
+                )?;
             }
             DiagnosticHint::HighFdPressure {
                 pid,

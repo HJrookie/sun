@@ -3,6 +3,7 @@
 pub mod procfs;
 pub mod query;
 pub mod sanitize;
+pub mod security;
 pub mod sock_diag;
 pub mod topology;
 pub mod traits;
@@ -24,6 +25,8 @@ pub struct InspectOptions {
     pub provider_budget: Duration,
     pub include_logs: bool,
     pub log_tail: usize,
+    pub include_env: bool,
+    pub reveal_secrets: bool,
 }
 
 impl Default for InspectOptions {
@@ -32,6 +35,8 @@ impl Default for InspectOptions {
             provider_budget: Duration::from_millis(120),
             include_logs: false,
             log_tail: 15,
+            include_env: false,
+            reveal_secrets: false,
         }
     }
 }
@@ -91,6 +96,7 @@ pub fn inspect_target_full(
             processes: Vec::new(),
             containers: Vec::new(),
             hints: vec![DiagnosticHint::NonLinuxHost],
+            host_steal_tenths: None,
             timings: PhaseTimings {
                 total_us: total_start.elapsed().as_micros() as u64,
                 ..Default::default()
@@ -192,11 +198,12 @@ fn run_port_pipeline(
     let sock_diag_us = t_sock.elapsed().as_micros() as u64;
 
     let inodes: Vec<u32> = sockets.iter().map(|s| s.inode).collect();
+    let hint_uids: Vec<u32> = sockets.iter().map(|s| s.uid).collect();
 
     let t_scan = Instant::now();
     let mut matched_pids = Vec::new();
     if !inodes.is_empty()
-        && let Ok(scan) = procfs::find_pids_by_inodes(&inodes)
+        && let Ok(scan) = procfs::find_pids_by_inodes_prioritized(&inodes, &hint_uids)
     {
         matched_pids = scan.matched_pids;
         if scan.permission_denied_count > 0 {
@@ -237,7 +244,7 @@ fn run_port_pipeline(
             );
         }
     }
-    run_init_and_logs(
+    run_init_logs_and_env(
         &mut processes,
         &mut containers,
         runtime_providers,
@@ -256,6 +263,9 @@ fn run_port_pipeline(
             &mut hints,
         );
     }
+    security::audit_listening_sockets(&sockets, true, &mut hints);
+    let host_steal_tenths = vitals::read_host_cpu_steal_tenths();
+    security::check_host_steal_warning(host_steal_tenths, &mut hints);
     let topology_us = t_topo.elapsed().as_micros() as u64;
 
     if check_same_pid_hint
@@ -273,6 +283,7 @@ fn run_port_pipeline(
         processes,
         containers,
         hints,
+        host_steal_tenths,
         timings: PhaseTimings {
             sock_diag_us,
             proc_scan_us,
@@ -310,7 +321,7 @@ fn run_pid_pipeline(
             &mut hints,
         );
     }
-    run_init_and_logs(
+    run_init_logs_and_env(
         &mut processes,
         &mut containers,
         runtime_providers,
@@ -329,6 +340,9 @@ fn run_pid_pipeline(
             &mut hints,
         );
     }
+    audit_process_listening(&processes, &mut hints);
+    let host_steal_tenths = vitals::read_host_cpu_steal_tenths();
+    security::check_host_steal_warning(host_steal_tenths, &mut hints);
     let topology_us = t_topo.elapsed().as_micros() as u64;
 
     EcosystemReport {
@@ -338,6 +352,7 @@ fn run_pid_pipeline(
         processes,
         containers,
         hints,
+        host_steal_tenths,
         timings: PhaseTimings {
             sock_diag_us: 0,
             proc_scan_us: 0,
@@ -394,6 +409,7 @@ fn run_path_pipeline(
             processes: Vec::new(),
             containers: Vec::new(),
             hints,
+            host_steal_tenths: None,
             timings: PhaseTimings {
                 sock_diag_us,
                 proc_scan_us,
@@ -428,7 +444,7 @@ fn run_path_pipeline(
             &mut hints,
         );
     }
-    run_init_and_logs(
+    run_init_logs_and_env(
         &mut processes,
         &mut containers,
         runtime_providers,
@@ -447,6 +463,9 @@ fn run_path_pipeline(
             &mut hints,
         );
     }
+    audit_process_listening(&processes, &mut hints);
+    let host_steal_tenths = vitals::read_host_cpu_steal_tenths();
+    security::check_host_steal_warning(host_steal_tenths, &mut hints);
     let topology_us = t_topo.elapsed().as_micros() as u64;
 
     EcosystemReport {
@@ -456,6 +475,7 @@ fn run_path_pipeline(
         processes,
         containers,
         hints,
+        host_steal_tenths,
         timings: PhaseTimings {
             sock_diag_us,
             proc_scan_us,
@@ -593,6 +613,7 @@ fn run_name_pipeline(
             processes: Vec::new(),
             containers: Vec::new(),
             hints,
+            host_steal_tenths: None,
             timings: PhaseTimings {
                 sock_diag_us: 0,
                 proc_scan_us,
@@ -624,7 +645,7 @@ fn run_name_pipeline(
             &mut hints,
         );
     }
-    run_init_and_logs(
+    run_init_logs_and_env(
         &mut processes,
         &mut containers,
         runtime_providers,
@@ -643,6 +664,9 @@ fn run_name_pipeline(
             &mut hints,
         );
     }
+    audit_process_listening(&processes, &mut hints);
+    let host_steal_tenths = vitals::read_host_cpu_steal_tenths();
+    security::check_host_steal_warning(host_steal_tenths, &mut hints);
     let topology_us = t_topo.elapsed().as_micros() as u64;
 
     EcosystemReport {
@@ -652,6 +676,7 @@ fn run_name_pipeline(
         processes,
         containers,
         hints,
+        host_steal_tenths,
         timings: PhaseTimings {
             sock_diag_us: 0,
             proc_scan_us,
@@ -664,7 +689,19 @@ fn run_name_pipeline(
 }
 
 #[cfg(target_os = "linux")]
-fn run_init_and_logs(
+fn audit_process_listening(processes: &[ProcessDetail], hints: &mut Vec<DiagnosticHint>) {
+    let all_listening: Vec<sun_model::SocketEndpoint> = processes
+        .iter()
+        .filter_map(|p| p.network.as_ref())
+        .flat_map(|n| n.listening.iter().cloned())
+        .collect();
+    if !all_listening.is_empty() {
+        security::audit_listening_sockets(&all_listening, false, hints);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_init_logs_and_env(
     processes: &mut [ProcessDetail],
     containers: &mut [ContainerDetail],
     runtime_providers: &[Arc<dyn RuntimeProvider>],
@@ -677,6 +714,12 @@ fn run_init_and_logs(
     } else {
         opts.provider_budget
     };
+
+    if opts.include_env {
+        for p in processes.iter_mut() {
+            p.env_vars = procfs::collect_process_env(p.pid, opts.reveal_secrets);
+        }
+    }
 
     if !init_providers.is_empty() {
         for proc_detail in processes.iter_mut() {

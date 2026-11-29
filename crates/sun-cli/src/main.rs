@@ -25,6 +25,14 @@ struct Cli {
     #[arg(short, long)]
     logs: bool,
 
+    /// 查看进程环境变量（默认自动掩码 KEY/SECRET/TOKEN/PASSWORD 等敏感凭据）
+    #[arg(short, long)]
+    env: bool,
+
+    /// 配合 --env 使用，明文显示被掩码的敏感环境变量
+    #[arg(long, requires = "env")]
+    reveal: bool,
+
     /// 展开超长命令行与完整内部进程列表
     #[arg(long)]
     full: bool,
@@ -60,13 +68,14 @@ fn print_quick_start() {
 
 常用选项:
   -l, --logs                附带展示关联服务/容器的末尾 15 行日志
+  -e, --env                 查看环境变量（默认对敏感密钥自动脱敏）
+  --reveal                  配合 --env 使用，明文显示敏感凭据
   --full                    展开被折叠的超长命令行
   --md                      导出脱敏 Markdown 排障报告
-  --json                    输出结构化 JSON（供脚本 / 未来 Web UI 使用）
+  --json                    输出结构化 JSON（供脚本 / 网页工作台使用）
   --timings                 打印各阶段微秒级耗时
-  工作台与网页版拓扑分析: https://vps-craft.com/sun
-  "
-  
+
+🌐 网页端生态拓扑可视化与一键安装: https://vps-craft.com/sun"
     );
 }
 
@@ -98,6 +107,8 @@ fn main() {
             provider_budget: Duration::from_millis(120),
             include_logs: cli.logs,
             log_tail: 15,
+            include_env: cli.env,
+            reveal_secrets: cli.reveal,
         },
     );
 

@@ -3,14 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use sun_model::TargetQuery;
 
-/// 智能语义解析用户输入（无子命令、零记忆负担）
 pub fn parse_target_arg(raw: &str) -> Result<TargetQuery, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("目标参数不能为空".to_string());
     }
 
-    // 1. 显式 PID 前缀: pid:1234
     if let Some(rest) = trimmed.strip_prefix("pid:") {
         let pid: u32 = rest
             .trim()
@@ -22,7 +20,6 @@ pub fn parse_target_arg(raw: &str) -> Result<TargetQuery, String> {
         return Ok(TargetQuery::Pid(pid));
     }
 
-    // 2. 显式端口前缀: :8080 / tcp:8080 / udp:8080
     let explicit_port_str = trimmed
         .strip_prefix(':')
         .or_else(|| trimmed.strip_prefix("tcp:"))
@@ -38,7 +35,6 @@ pub fn parse_target_arg(raw: &str) -> Result<TargetQuery, String> {
         return Ok(TargetQuery::Port(port));
     }
 
-    // 3. 路径判断: /xxx、./xxx、../xxx 或包含路径分隔符
     if trimmed.starts_with('/')
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
@@ -47,7 +43,6 @@ pub fn parse_target_arg(raw: &str) -> Result<TargetQuery, String> {
         return Ok(TargetQuery::Path(trimmed.to_string()));
     }
 
-    // 4. 纯数字判断: <= 65535 走智能端口/PID 双态探测；> 65535 直接识别为 PID
     if trimmed.chars().all(|c| c.is_ascii_digit()) {
         let num: u32 = trimmed
             .parse()
@@ -61,11 +56,9 @@ pub fn parse_target_arg(raw: &str) -> Result<TargetQuery, String> {
         return Ok(TargetQuery::Pid(num));
     }
 
-    // 5. 其余视为进程名 / 服务名 / 容器名模糊查询
     Ok(TargetQuery::Name(trimmed.to_string()))
 }
 
-/// 纯函数路径匹配：支持精确文件、目录前缀（防 /var/log 误匹配 /var/log2）及 "(deleted)" 幽灵句柄
 pub fn matches_fs_path(candidate: &str, query_raw: &str, query_canonical: Option<&str>) -> bool {
     let clean = candidate.strip_suffix(" (deleted)").unwrap_or(candidate);
     check_single_path(clean, query_raw)
@@ -85,7 +78,6 @@ fn check_single_path(clean_candidate: &str, target: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// 判断是否应过滤掉 sun 自身及其调用壳（如 sh -c "sun nginx"）
 pub fn should_exclude_self_process(
     pid: u32,
     self_pid: u32,
@@ -98,14 +90,11 @@ pub fn should_exclude_self_process(
     ancestors.contains(&pid) && cmdline.contains("sun")
 }
 
-/// 把同属一套 Master/Worker 体系的命中进程归并，避免一个 Nginx 展开出 13 屏
-/// 输入条目为 (pid, ppid, comm, cmdline)，返回 Vec<(主展示PID, 折叠的子Worker PIDs)>
 pub fn group_worker_trees(entries: &[(u32, u32, String, String)]) -> Vec<(u32, Vec<u32>)> {
     let pid_set: HashSet<u32> = entries.iter().map(|e| e.0).collect();
     let mut children_under_parent: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut handled: HashSet<u32> = HashSet::new();
 
-    // 1. 若子进程的 PPID 本身也在命中列表里（典型如 nginx: master + workers），把子进程归并到 Master 名下
     for (pid, ppid, _, _) in entries {
         if *ppid != 0 && *ppid != *pid && pid_set.contains(ppid) {
             children_under_parent.entry(*ppid).or_default().push(*pid);
@@ -114,7 +103,6 @@ pub fn group_worker_trees(entries: &[(u32, u32, String, String)]) -> Vec<(u32, V
     }
 
     let mut result: Vec<(u32, Vec<u32>)> = Vec::new();
-    // 2. 其余尚未被父进程吸收的进程，若共享相同 (ppid, comm, cmdline) 且 ppid > 1，也聚合成组
     let mut sibling_groups: HashMap<(u32, &str, &str), Vec<u32>> = HashMap::new();
     for (pid, ppid, comm, cmdline) in entries {
         if handled.contains(pid) {
@@ -147,12 +135,45 @@ pub fn group_worker_trees(entries: &[(u32, u32, String, String)]) -> Vec<(u32, V
     result
 }
 
+/// 零堆分配 ASCII 大小写不敏感字节切片包含检测（用于 /proc 热路径）
+#[inline]
+pub fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
+/// 零分配抽取 /proc/<pid>/stat 中 (pid, ppid, comm_slice)
+pub fn extract_stat_comm_slice(bytes: &[u8]) -> Option<(u32, u32, &[u8])> {
+    let open = bytes.iter().position(|&b| b == b'(')?;
+    let close = bytes.iter().rposition(|&b| b == b')')?;
+    if close <= open {
+        return None;
+    }
+    let pid: u32 = std::str::from_utf8(bytes[..open].trim_ascii())
+        .ok()?
+        .parse()
+        .ok()?;
+    let rest = bytes.get(close + 1..)?.trim_ascii_start();
+    let mut parts = rest.split(|&b| b == b' ').filter(|s| !s.is_empty());
+    let _state = parts.next()?;
+    let ppid: u32 = std::str::from_utf8(parts.next()?).ok()?.parse().ok()?;
+    Some((pid, ppid, &bytes[open + 1..close]))
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use crate::procfs::{
-        parse_ascii_u32, parse_cmdline, parse_proc_stat, parse_socket_inode, read_at_into,
-        readlink_path,
+        parse_ascii_u32, parse_proc_stat, parse_socket_inode, read_at_into, readlink_path,
     };
     use crate::sanitize::sanitize_terminal;
     use rustix::fd::AsFd;
@@ -231,7 +252,6 @@ mod linux {
         ancestors
     }
 
-    /// 并行按关键字（comm / cmdline / systemd unit）查找进程
     pub fn find_pids_by_name(keyword: &str) -> std::io::Result<NameScanResult> {
         let proc_fd = openat(
             CWD,
@@ -254,29 +274,42 @@ mod linux {
             }
         }
 
-        let needle = keyword.to_ascii_lowercase();
+        let needle_bytes: Vec<u8> = keyword.bytes().map(|b| b.to_ascii_lowercase()).collect();
         let self_pid = std::process::id();
         let ancestors = read_self_ancestors();
 
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8);
-        let chunk_size = (pids.len() / workers).max(1);
+            .clamp(1, 8)
+            .min(pids.len().max(1));
+        let cursor = AtomicUsize::new(0);
         let denied = AtomicUsize::new(0);
         let matches = std::sync::Mutex::new(Vec::new());
 
         std::thread::scope(|s| {
-            for chunk in pids.chunks(chunk_size) {
+            for _ in 0..workers {
                 let proc_ref = proc_fd.as_fd();
+                let pids_ref = &pids;
+                let cursor_ref = &cursor;
                 let denied_ref = &denied;
                 let matches_ref = &matches;
-                let needle_ref = &needle;
+                let needle_ref = &needle_bytes;
                 let ancestors_ref = &ancestors;
 
                 s.spawn(move || {
-                    let mut buf = Vec::with_capacity(2048);
-                    for (pid, pid_cstr) in chunk {
+                    let mut stat_buf = Vec::with_capacity(512);
+                    let mut cmd_buf = Vec::with_capacity(2048);
+                    let mut cg_buf = Vec::with_capacity(512);
+
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some((pid, pid_cstr)) = pids_ref.get(idx) else {
+                            break;
+                        };
+                        if *pid == self_pid {
+                            continue;
+                        }
                         let pid_dir = match openat(
                             proc_ref,
                             pid_cstr.as_c_str(),
@@ -292,40 +325,62 @@ mod linux {
                             Err(_) => continue,
                         };
 
-                        if read_at_into(&pid_dir, c"stat", &mut buf).is_none() {
+                        if read_at_into(&pid_dir, c"stat", &mut stat_buf).is_none() {
                             continue;
                         }
-                        let Some(st) = parse_proc_stat(&buf) else {
+                        let Some((parsed_pid, ppid, comm_slice)) =
+                            extract_stat_comm_slice(&stat_buf)
+                        else {
                             continue;
                         };
-                        let cmdline = if read_at_into(&pid_dir, c"cmdline", &mut buf).is_some() {
-                            parse_cmdline(&buf, &st.comm)
+
+                        let mut hit = contains_ascii_ignore_case(comm_slice, needle_ref);
+                        let has_cmd = read_at_into(&pid_dir, c"cmdline", &mut cmd_buf).is_some();
+                        let cmd_end = if has_cmd {
+                            let end = cmd_buf
+                                .iter()
+                                .rposition(|&b| b != 0)
+                                .map(|i| i + 1)
+                                .unwrap_or(0);
+                            for b in &mut cmd_buf[..end] {
+                                if *b == 0 {
+                                    *b = b' ';
+                                }
+                            }
+                            end
                         } else {
-                            format!("[{}]", st.comm)
+                            0
+                        };
+
+                        if !hit && cmd_end > 0 {
+                            hit = contains_ascii_ignore_case(&cmd_buf[..cmd_end], needle_ref);
+                        }
+
+                        if !hit && read_at_into(&pid_dir, c"cgroup", &mut cg_buf).is_some() {
+                            hit = contains_ascii_ignore_case(&cg_buf, needle_ref);
+                        }
+
+                        if !hit {
+                            continue;
+                        }
+
+                        let comm = sanitize_terminal(&String::from_utf8_lossy(comm_slice));
+                        let cmdline = if cmd_end > 0 {
+                            sanitize_terminal(String::from_utf8_lossy(&cmd_buf[..cmd_end]).trim())
+                        } else {
+                            format!("[{comm}]")
                         };
 
                         if should_exclude_self_process(*pid, self_pid, ancestors_ref, &cmdline) {
                             continue;
                         }
 
-                        let mut hit = st.comm.to_ascii_lowercase().contains(needle_ref)
-                            || cmdline.to_ascii_lowercase().contains(needle_ref);
-
-                        if !hit && read_at_into(&pid_dir, c"cgroup", &mut buf).is_some() {
-                            let cg = sanitize_terminal(&String::from_utf8_lossy(&buf));
-                            if cg.to_ascii_lowercase().contains(needle_ref) {
-                                hit = true;
-                            }
-                        }
-
-                        if hit {
-                            matches_ref.lock().unwrap().push(NameMatchItem {
-                                pid: st.pid,
-                                ppid: st.ppid,
-                                comm: st.comm,
-                                cmdline,
-                            });
-                        }
+                        matches_ref.lock().unwrap().push(NameMatchItem {
+                            pid: parsed_pid,
+                            ppid,
+                            comm,
+                            cmdline,
+                        });
                     }
                 });
             }
@@ -339,7 +394,6 @@ mod linux {
         })
     }
 
-    /// 并行反查打开了指定文件路径（含 deleted）、工作目录、可执行文件或 Unix Socket 的进程
     pub fn find_pids_by_path(
         raw_path: &str,
         canonical_path: Option<&str>,
@@ -370,14 +424,17 @@ mod linux {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8);
-        let chunk_size = (pids.len() / workers).max(1);
+            .clamp(1, 8)
+            .min(pids.len().max(1));
+        let cursor = AtomicUsize::new(0);
         let denied = AtomicUsize::new(0);
         let matched = std::sync::Mutex::new(Vec::new());
 
         std::thread::scope(|s| {
-            for chunk in pids.chunks(chunk_size) {
+            for _ in 0..workers {
                 let proc_ref = proc_fd.as_fd();
+                let pids_ref = &pids;
+                let cursor_ref = &cursor;
                 let denied_ref = &denied;
                 let matched_ref = &matched;
 
@@ -385,7 +442,11 @@ mod linux {
                     let mut fd_dir_buf = [MaybeUninit::<u8>::uninit(); 8192];
                     let mut link_buf = [MaybeUninit::<u8>::uninit(); 1024];
 
-                    for (pid, pid_cstr) in chunk {
+                    loop {
+                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some((pid, pid_cstr)) = pids_ref.get(idx) else {
+                            break;
+                        };
                         if *pid == self_pid {
                             continue;
                         }
@@ -463,8 +524,6 @@ mod linux {
                                     Err(_) => continue,
                                 }
                             }
-                        } else if hits.is_empty() {
-                            // fd 目录不可读且未命中 exe/cwd
                         }
 
                         if !hits.is_empty() {
@@ -565,5 +624,13 @@ mod tests {
             &ancestors,
             "/bin/bash"
         ));
+    }
+
+    #[test]
+    fn zero_alloc_case_insensitive_search_works() {
+        assert!(contains_ascii_ignore_case(b"Nginx: Master", b"nginx"));
+        assert!(!contains_ascii_ignore_case(b"python3", b"nginx"));
+        let st = extract_stat_comm_slice(b"123 (Web (1)) S 99 1").unwrap();
+        assert_eq!(st, (123, 99, &b"Web (1)"[..]));
     }
 }

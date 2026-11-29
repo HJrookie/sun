@@ -52,7 +52,6 @@ pub fn parse_limits_nofile(bytes: &[u8]) -> Option<(Option<u64>, Option<u64>)> {
     for line in bytes.split(|&b| b == b'\n') {
         if let Some(rest) = line.strip_prefix(b"Max open files") {
             let tokens: Vec<&str> = std::str::from_utf8(rest).ok()?.split_whitespace().collect();
-            // 格式: "<soft> <hard> files"
             if tokens.len() >= 2 {
                 let soft = parse_limit_val(tokens[0]);
                 let hard = parse_limit_val(tokens[1]);
@@ -76,6 +75,31 @@ pub fn parse_uptime_secs(bytes: &[u8]) -> Option<f64> {
     first.parse::<f64>().ok()
 }
 
+/// 从 `/proc/stat` 首行解析宿主机累计 CPU Steal 占比（单位：十分之一百分比，如 150 = 15.0%）
+/// 严格按内核口径累加 user..=steal (8 项)，绝不重复累加已计入 user/nice 的 guest 时间。
+pub fn parse_host_cpu_steal_tenths(bytes: &[u8]) -> Option<u16> {
+    let first_line = bytes.split(|&b| b == b'\n').next()?;
+    let line_str = std::str::from_utf8(first_line).ok()?;
+    let mut parts = line_str.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let cols: Vec<u64> = parts
+        .take(8)
+        .filter_map(|t| t.parse::<u64>().ok())
+        .collect();
+    if cols.len() < 8 {
+        return None;
+    }
+    let total: u64 = cols.iter().sum();
+    if total == 0 {
+        return None;
+    }
+    let steal = cols[7];
+    let tenths = steal.saturating_mul(1000) / total;
+    Some(tenths.min(1000) as u16)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
@@ -85,6 +109,19 @@ mod linux {
     use std::mem::MaybeUninit;
     use std::sync::OnceLock;
     use sun_model::ProcessVitals;
+
+    pub fn read_host_cpu_steal_tenths() -> Option<u16> {
+        let fd = openat(
+            CWD,
+            c"/proc/stat",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let mut buf = [0u8; 512];
+        let n = rustix::io::read(&fd, &mut buf).ok()?;
+        parse_host_cpu_steal_tenths(&buf[..n])
+    }
 
     pub fn collect_vitals(
         pid_fd: &OwnedFd,
@@ -181,7 +218,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::collect_vitals;
+pub use linux::{collect_vitals, read_host_cpu_steal_tenths};
 
 #[cfg(test)]
 mod tests {
@@ -205,5 +242,11 @@ mod tests {
 
         let unlim = b"Max open files            unlimited            unlimited            files\n";
         assert_eq!(parse_limits_nofile(unlim), Some((None, None)));
+    }
+
+    #[test]
+    fn parses_host_cpu_steal_tenths_from_proc_stat() {
+        let raw = b"cpu  1000 0 500 7000 0 0 0 1500 200 0\ncpu0 500 0 250 3500 0 0 0 750 100 0\n";
+        assert_eq!(parse_host_cpu_steal_tenths(raw), Some(150));
     }
 }

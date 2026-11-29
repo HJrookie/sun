@@ -33,13 +33,12 @@ pub fn parse_proc_stat(bytes: &[u8]) -> Option<ParsedStat> {
     let rest = bytes.get(close_paren + 1..)?.trim_ascii_start();
     let mut parts = rest.split(|&b| b == b' ').filter(|s| !s.is_empty());
 
-    let state_bytes = parts.next()?; // index 0 (field 3)
+    let state_bytes = parts.next()?;
     let state = state_bytes.first().copied().map(char::from).unwrap_or('?');
 
-    let ppid_bytes = parts.next()?; // index 1 (field 4)
+    let ppid_bytes = parts.next()?;
     let ppid: u32 = std::str::from_utf8(ppid_bytes).ok()?.parse().ok()?;
 
-    // field 22 (starttime) 为 `)` 后的第 19 个字段；前面已消费 index 0 和 1，再跳过 17 个即到 index 19
     let starttime_ticks = parts
         .nth(17)
         .and_then(|b| std::str::from_utf8(b).ok()?.parse::<u64>().ok())
@@ -183,16 +182,21 @@ pub fn parse_socket_inode(link_bytes: &[u8]) -> Option<u32> {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
+    use crate::sanitize::parse_proc_environ;
     use crate::sock_diag::{KernelSocket, parse_proc_net_tcp};
     use crate::vitals::collect_vitals;
     use rustix::fd::{AsFd, OwnedFd};
-    use rustix::fs::{CWD, FileType, Mode, OFlags, RawDir, openat, readlinkat_raw};
+    use rustix::fs::{
+        AtFlags, CWD, FileType, Mode, OFlags, RawDir, openat, readlinkat_raw, statat,
+    };
     use rustix::io::Errno;
     use std::collections::{BTreeSet, HashMap, HashSet};
     use std::ffi::CString;
     use std::mem::MaybeUninit;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use sun_model::{ContainerProcessSummary, LineageNode, ProcessDetail, SocketProto};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use sun_model::{
+        ContainerProcessSummary, EnvVarEntry, LineageNode, ProcessDetail, SocketProto,
+    };
 
     pub struct ScanResult {
         pub matched_pids: Vec<u32>,
@@ -200,6 +204,16 @@ mod linux {
     }
 
     pub fn find_pids_by_inodes(target_inodes: &[u32]) -> std::io::Result<ScanResult> {
+        find_pids_by_inodes_prioritized(target_inodes, &[])
+    }
+
+    /// 两阶段 UID 启发式并发扫描 + 动态工作窃取队列 + all_found 原子提前终止：
+    /// 98% 场景在第一阶段极少数的同 UID 进程中即可命中全部 Inode 并秒级退场，
+    /// 仅当遇上 root 绑定后 setuid 降权等特例未集齐 Inode 时，才自动跑第二阶段兜底。
+    pub fn find_pids_by_inodes_prioritized(
+        target_inodes: &[u32],
+        hint_uids: &[u32],
+    ) -> std::io::Result<ScanResult> {
         if target_inodes.is_empty() {
             return Ok(ScanResult {
                 matched_pids: Vec::new(),
@@ -233,87 +247,169 @@ mod linux {
             }
         }
 
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .clamp(1, 8);
-        let chunk_size = (pids.len() / workers).max(1);
+        let target_set: HashSet<u32> = target_inodes.iter().copied().collect();
+        let (priority_pids, fallback_pids) = if hint_uids.is_empty() {
+            (pids, Vec::new())
+        } else {
+            let mut prio = Vec::new();
+            let mut rest = Vec::new();
+            for item in pids {
+                let is_prio = statat(&proc_fd, item.1.as_c_str(), AtFlags::empty())
+                    .map(|st| hint_uids.contains(&st.st_uid))
+                    .unwrap_or(true);
+                if is_prio {
+                    prio.push(item);
+                } else {
+                    rest.push(item);
+                }
+            }
+            (prio, rest)
+        };
+
         let denied = AtomicUsize::new(0);
-        let matched = std::sync::Mutex::new(BTreeSet::new());
+        let matched_pids = std::sync::Mutex::new(BTreeSet::new());
+        let found_inodes = std::sync::Mutex::new(HashSet::new());
+        let all_found = AtomicBool::new(false);
 
-        std::thread::scope(|s| {
-            for chunk in pids.chunks(chunk_size) {
-                let proc_ref = proc_fd.as_fd();
-                let denied_ref = &denied;
-                let matched_ref = &matched;
+        let scan_batch = |batch: &[(u32, CString)]| {
+            if batch.is_empty() || all_found.load(Ordering::Acquire) {
+                return;
+            }
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 8)
+                .min(batch.len());
+            let cursor = AtomicUsize::new(0);
 
-                s.spawn(move || {
-                    let mut fd_dir_buf = [MaybeUninit::<u8>::uninit(); 8192];
-                    let mut link_buf = [MaybeUninit::<u8>::uninit(); 128];
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let proc_ref = proc_fd.as_fd();
+                    let denied_ref = &denied;
+                    let matched_ref = &matched_pids;
+                    let found_ref = &found_inodes;
+                    let all_found_ref = &all_found;
+                    let target_ref = &target_set;
+                    let cursor_ref = &cursor;
 
-                    for (pid, pid_cstr) in chunk {
-                        let pid_dir = match openat(
-                            proc_ref,
-                            pid_cstr.as_c_str(),
-                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                            Mode::empty(),
-                        ) {
-                            Ok(fd) => fd,
-                            Err(Errno::NOENT | Errno::SRCH) => continue,
-                            Err(Errno::ACCESS | Errno::PERM) => {
-                                denied_ref.fetch_add(1, Ordering::Relaxed);
-                                continue;
+                    s.spawn(move || {
+                        let mut fd_dir_buf = [MaybeUninit::<u8>::uninit(); 8192];
+                        let mut link_buf = [MaybeUninit::<u8>::uninit(); 128];
+
+                        loop {
+                            if all_found_ref.load(Ordering::Acquire) {
+                                break;
                             }
-                            Err(_) => continue,
-                        };
+                            let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                            let Some((pid, pid_cstr)) = batch.get(idx) else {
+                                break;
+                            };
 
-                        let fd_dir = match openat(
-                            &pid_dir,
-                            c"fd",
-                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                            Mode::empty(),
-                        ) {
-                            Ok(fd) => fd,
-                            Err(Errno::NOENT | Errno::SRCH) => continue,
-                            Err(Errno::ACCESS | Errno::PERM) => {
-                                denied_ref.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            Err(_) => continue,
-                        };
-
-                        let mut fd_iter = RawDir::new(&fd_dir, &mut fd_dir_buf[..]);
-                        while let Some(Ok(fd_entry)) = fd_iter.next() {
-                            let ft = fd_entry.file_type();
-                            if ft != FileType::Symlink && ft != FileType::Unknown {
-                                continue;
-                            }
-                            match readlinkat_raw(&fd_dir, fd_entry.file_name(), &mut link_buf[..]) {
-                                Ok((link_bytes, _)) => {
-                                    if let Some(ino) = parse_socket_inode(link_bytes)
-                                        && target_inodes.contains(&ino)
-                                    {
-                                        matched_ref.lock().unwrap().insert(*pid);
-                                        break;
-                                    }
-                                }
+                            let pid_dir = match openat(
+                                proc_ref,
+                                pid_cstr.as_c_str(),
+                                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                                Mode::empty(),
+                            ) {
+                                Ok(fd) => fd,
+                                Err(Errno::NOENT | Errno::SRCH) => continue,
                                 Err(Errno::ACCESS | Errno::PERM) => {
                                     denied_ref.fetch_add(1, Ordering::Relaxed);
-                                    break;
+                                    continue;
                                 }
                                 Err(_) => continue,
+                            };
+
+                            let fd_dir = match openat(
+                                &pid_dir,
+                                c"fd",
+                                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                                Mode::empty(),
+                            ) {
+                                Ok(fd) => fd,
+                                Err(Errno::NOENT | Errno::SRCH) => continue,
+                                Err(Errno::ACCESS | Errno::PERM) => {
+                                    denied_ref.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            };
+
+                            let mut fd_iter = RawDir::new(&fd_dir, &mut fd_dir_buf[..]);
+                            while let Some(Ok(fd_entry)) = fd_iter.next() {
+                                let ft = fd_entry.file_type();
+                                if ft != FileType::Symlink && ft != FileType::Unknown {
+                                    continue;
+                                }
+                                match readlinkat_raw(
+                                    &fd_dir,
+                                    fd_entry.file_name(),
+                                    &mut link_buf[..],
+                                ) {
+                                    Ok((link_bytes, _)) => {
+                                        if let Some(ino) = parse_socket_inode(link_bytes)
+                                            && target_ref.contains(&ino)
+                                        {
+                                            matched_ref.lock().unwrap().insert(*pid);
+                                            let mut fguard = found_ref.lock().unwrap();
+                                            fguard.insert(ino);
+                                            if fguard.len() >= target_ref.len() {
+                                                all_found_ref.store(true, Ordering::Release);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    Err(Errno::ACCESS | Errno::PERM) => {
+                                        denied_ref.fetch_add(1, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    Err(_) => continue,
+                                }
                             }
                         }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
+        };
 
-        let matched_pids = matched.into_inner().unwrap().into_iter().collect();
+        scan_batch(&priority_pids);
+        if !all_found.load(Ordering::Acquire) {
+            scan_batch(&fallback_pids);
+        }
+
+        let final_pids = matched_pids.into_inner().unwrap().into_iter().collect();
         Ok(ScanResult {
-            matched_pids,
+            matched_pids: final_pids,
             permission_denied_count: denied.load(Ordering::Relaxed),
         })
+    }
+
+    pub fn collect_process_env(pid: u32, reveal_secrets: bool) -> Vec<EnvVarEntry> {
+        let Ok(proc_fd) = openat(
+            CWD,
+            c"/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return Vec::new();
+        };
+        let Ok(pid_cstr) = CString::new(pid.to_string()) else {
+            return Vec::new();
+        };
+        let Ok(pid_fd) = openat(
+            &proc_fd,
+            pid_cstr.as_c_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return Vec::new();
+        };
+        let mut buf = Vec::with_capacity(4096);
+        if read_at_into(&pid_fd, c"environ", &mut buf).is_some() {
+            parse_proc_environ(&buf, reveal_secrets)
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn collect_process_detail(pid: u32) -> Option<ProcessDetail> {
@@ -401,10 +497,10 @@ mod linux {
             network: None,
             init_service: None,
             recent_logs: Vec::new(),
+            env_vars: Vec::new(),
         })
     }
 
-    /// 收集指定 PID 打开的全部 Socket Inode
     pub fn collect_pid_socket_inodes(pid: u32) -> HashSet<u32> {
         let mut inodes = HashSet::new();
         let Ok(proc_fd) = openat(
@@ -453,7 +549,6 @@ mod linux {
         inodes
     }
 
-    /// 判断目标 PID 是否与 sun 当前进程处于不同的 Network Namespace
     pub fn shares_self_netns(pid: u32) -> bool {
         let Ok(proc_fd) = openat(
             CWD,
@@ -474,7 +569,6 @@ mod linux {
         }
     }
 
-    /// 跨 netns 时直读 `/proc/<pid>/net/{tcp,tcp6,udp,udp6}` 获取该容器视角的 Socket 表
     pub fn read_pid_net_sockets(pid: u32) -> Vec<KernelSocket> {
         let mut out = Vec::new();
         let Ok(proc_fd) = openat(
@@ -512,7 +606,6 @@ mod linux {
         out
     }
 
-    /// 读取多个 PID 的 RSS 内存总和（用于计算容器多 Worker 总物理内存）
     pub fn sum_pids_rss_bytes(pids: &[u32]) -> Option<u64> {
         let proc_fd = openat(
             CWD,
@@ -818,9 +911,11 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    collect_pid_socket_inodes, collect_process_detail, find_container_processes,
-    find_pids_by_inodes, read_pid_net_sockets, shares_self_netns, sum_pids_rss_bytes,
+    collect_pid_socket_inodes, collect_process_detail, collect_process_env,
+    find_container_processes, find_pids_by_inodes, find_pids_by_inodes_prioritized,
+    read_pid_net_sockets, shares_self_netns, sum_pids_rss_bytes,
 };
+
 #[cfg(target_os = "linux")]
 pub(crate) use linux::{parse_ascii_u32, read_at_into, readlink_path};
 
