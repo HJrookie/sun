@@ -1,10 +1,10 @@
 #!/bin/sh
 # sun 一键静态安装脚本 — 兼容 Alpine ash / Debian dash / bash / zsh
-# 用法: curl -fsSL https://raw.githubusercontent.com/\<OWNER\>/sun/main/scripts/install.sh | sh
+# 用法: curl -fsSL https://raw.githubusercontent.com/HJrookie/sun/main/scripts/install.sh | sh
 
 set -eu
 
-REPO="${SUN_REPO:-owner/sun}"
+REPO="${SUN_REPO:-HJrookie/sun}"
 VERSION="${SUN_VERSION:-latest}"
 
 need_cmd() {
@@ -117,3 +117,4 @@ else
 fi
 
 echo "尝试运行: sun 8080"
+echo "☀️  Powered by VPS-Craft Workbench · https://vps-craft.com/sun"
