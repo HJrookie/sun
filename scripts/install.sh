@@ -1,6 +1,6 @@
 #!/bin/sh
 # sun 一键静态安装脚本 — 兼容 Alpine ash / Debian dash / bash / zsh
-# 用法: curl -fsSL https://raw.githubusercontent.com/HJrookie/sun/main/scripts/install.sh | sh
+# 用法: curl -fsSL https://vps-craft.com/sun | sh
 
 set -eu
 
@@ -16,6 +16,7 @@ need_cmd() {
 
 need_cmd uname
 need_cmd mktemp
+need_cmd tar
 
 OS="$(uname -s)"
 if [ "$OS" != "Linux" ]; then
@@ -63,7 +64,7 @@ $FETCH "${BASE_URL}/SHA256SUMS" > "${TMP_DIR}/SHA256SUMS"
 echo "🔒 正在校验 SHA256 完整性..."
 (
     cd "$TMP_DIR"
-    EXPECTED="$(grep " ${ASSET}\$" SHA256SUMS | awk '{print $1}')"
+    EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f {print $1; exit}' SHA256SUMS)"
     if [ -z "$EXPECTED" ]; then
         echo "错误: SHA256SUMS 中未找到 ${ASSET}" >&2
         exit 1
@@ -84,7 +85,7 @@ echo "🔒 正在校验 SHA256 完整性..."
 
 tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
 
-# 选择安装目录（优先 /usr/local/bin，非 root 自动降级到 ~/.local/bin）
+# 选择安装目录（优先 /usr/local/bin，非 root 管道安装自动降级到 ~/.local/bin）
 INSTALL_DIR="${SUN_INSTALL_DIR:-}"
 if [ -z "$INSTALL_DIR" ]; then
     if [ "$(id -u)" -eq 0 ] || [ -w /usr/local/bin ]; then
@@ -106,6 +107,7 @@ fi
 
 echo "✅ 安装成功: ${INSTALL_DIR}/sun"
 
+hash -r 2>/dev/null || true
 if ! command -v sun >/dev/null 2>&1; then
     echo "👉 请将 ${INSTALL_DIR} 加入 PATH:"
     echo "   export PATH=\"${INSTALL_DIR}:\$PATH\""
